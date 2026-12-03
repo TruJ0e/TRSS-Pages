@@ -320,6 +320,71 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex="0"]:
   line-height: 1.5;
 }
 
+/* Learner-native exam countdown. It is hidden until a complete, valid
+   schedule produces a supported state. There is deliberately no motion. */
+.exam-countdown,
+.exam-schedule-fallback {
+  width: 100%;
+  min-height: 80px;
+  box-sizing: border-box;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+  padding: 14px 18px;
+  color: var(--text-main);
+}
+
+.exam-countdown__eyebrow {
+  display: block;
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  margin-bottom: 5px;
+  text-transform: uppercase;
+}
+
+.exam-countdown__body {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.exam-countdown__number {
+  flex: 0 0 auto;
+  font-size: clamp(2.25rem, 7vw, 3.35rem);
+  font-variant-numeric: tabular-nums;
+  line-height: 0.95;
+}
+
+.exam-countdown__message {
+  font-size: clamp(1rem, 2.4vw, 1.2rem);
+  font-weight: 800;
+  line-height: 1.25;
+  margin: 0;
+}
+
+.exam-countdown__date,
+.exam-countdown__note {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  line-height: 1.35;
+}
+
+.exam-countdown__date {
+  margin: 3px 0 0;
+}
+
+.exam-countdown__note {
+  display: block;
+  margin-top: 7px;
+}
+
+.exam-schedule-fallback p {
+  margin: 0;
+}
+
 .section-block {
   display: flex;
   flex-direction: column;
@@ -2136,6 +2201,39 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex="0"]:
     gap: 8px;
   }
 
+  .exam-countdown,
+  .exam-schedule-fallback {
+    min-height: 80px;
+    padding: 9px 12px;
+  }
+
+  .exam-countdown__body {
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .exam-countdown__number {
+    font-size: clamp(1.9rem, 10vw, 2.5rem);
+  }
+
+  .exam-countdown__eyebrow {
+    font-size: 0.66rem;
+    margin-bottom: 2px;
+  }
+
+  .exam-countdown__message {
+    font-size: 0.92rem;
+  }
+
+  .exam-countdown__date,
+  .exam-countdown__note {
+    font-size: 0.7rem;
+  }
+
+  .exam-countdown__note {
+    margin-top: 3px;
+  }
+
   /* Mobile Footer */
   .site-footer {
     padding: 6px 10px max(6px, env(safe-area-inset-bottom, 6px));
@@ -2161,5 +2259,764 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex="0"]:
   .footer-disclaimer {
     font-size: 0.58rem;
     line-height: 1.2;
+  }
+}
+
+@media print {
+  .exam-countdown,
+  .exam-schedule-fallback {
+    display: none !important;
+  }
+}
+
+/* ===== Chapter Cram Sheet (Candidate 2) ===== */
+.cram-entry-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 14px;
+}
+
+.cram-open-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 10px 18px;
+  border-radius: var(--radius-sm);
+  border: 1px solid #94a3b8;
+  background: var(--surface);
+  color: var(--text-main);
+  font-weight: 700;
+  font-size: 1rem;
+}
+
+.cram-open-btn:hover {
+  background: var(--surface-alt);
+  border-color: #64748b;
+}
+
+.cram-open-desc {
+  color: #475569;
+  font-size: 0.9rem;
+}
+
+.cram-screen {
+  max-width: 760px;
+  margin: 0 auto;
+  width: 100%;
+  font-size: 1rem;
+}
+
+.cram-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.cram-print-btn,
+.cram-back-btn {
+  min-height: 44px;
+  padding: 10px 18px;
+  border-radius: var(--radius-sm);
+  font-weight: 700;
+  font-size: 1rem;
+}
+
+.cram-back-btn {
+  background: var(--surface);
+  color: var(--text-main);
+  border: 1px solid #94a3b8;
+}
+
+.cram-back-btn:hover {
+  background: var(--surface-alt);
+}
+
+.cram-print-btn:disabled {
+  cursor: not-allowed;
+}
+
+.cram-back-btn:focus-visible,
+.cram-open-btn:focus-visible,
+.cram-print-btn:focus-visible,
+.cram-full-link a:focus-visible,
+.cram-doc-title:focus-visible {
+  outline: 3px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.cram-status {
+  margin: 0 0 6px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.cram-print-help {
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: #78350f;
+}
+
+.cram-print-advice {
+  margin: 0 0 18px;
+  color: #475569;
+  font-size: 0.9rem;
+}
+
+.cram-doc {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 20px;
+  font-size: 1rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.cram-doc-id {
+  margin: 0 0 4px;
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: #334155;
+}
+
+.cram-doc-title {
+  margin: 0 0 10px;
+  font-size: 1.5rem;
+  line-height: 1.25;
+}
+
+.cram-doc-kind {
+  font-weight: 600;
+  color: #334155;
+}
+
+.cram-doc-notice {
+  margin: 0 0 14px;
+  padding: 8px 12px;
+  border-left: 4px solid #64748b;
+  background: var(--surface-alt);
+}
+
+.cram-doc-section h2 {
+  margin: 18px 0 6px;
+  font-size: 1.2rem;
+}
+
+.cram-doc-section dl {
+  margin: 0;
+}
+
+.cram-doc-entry {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.cram-doc-entry dt {
+  font-weight: 700;
+}
+
+.cram-doc-entry dd {
+  margin: 2px 0 0;
+}
+
+.cram-doc-missing {
+  font-style: italic;
+  color: #475569;
+}
+
+.cram-doc-source {
+  margin: 16px 0 0;
+  font-size: 0.9rem;
+  color: #334155;
+}
+
+.cram-full-link {
+  margin: 14px 0 0;
+}
+
+.cram-full-link a[hidden],
+.cram-print-help[hidden] {
+  display: none;
+}
+
+.cram-head {
+  margin-bottom: 12px;
+}
+
+.cram-full-link a {
+  display: inline-block;
+  min-height: 44px;
+  padding: 10px 0;
+  font-weight: 700;
+  color: var(--primary-hover);
+}
+
+@media (max-width: 640px) {
+  .cram-doc {
+    padding: 14px;
+  }
+  .cram-toolbar > button {
+    flex: 1 1 100%;
+  }
+}
+
+/* --- Print sheet: absolute units only, identical on every viewport --- */
+.cram-print-sheet {
+  display: none;
+}
+
+.cram-measure-host {
+  position: absolute;
+  left: -10000px;
+  top: 0;
+  width: 6.5in;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.cram-sheet {
+  width: 6.5in;
+  font-family: Arial, "Helvetica Neue", Helvetica, "Liberation Sans", sans-serif;
+  color: #111111;
+  background: #ffffff;
+  line-height: 1.25;
+  font-size: 11pt;
+  -webkit-print-color-adjust: economy;
+  print-color-adjust: economy;
+}
+
+.cram-sheet p {
+  margin: 0;
+}
+
+.cram-sheet-header {
+  padding-bottom: 6pt;
+  border-bottom: 0.75pt solid #bdbdbd;
+}
+
+.cram-sheet-id {
+  font-size: 10pt;
+  font-weight: 700;
+  color: #333333;
+  overflow-wrap: anywhere;
+}
+
+.cram-sheet-title {
+  font-size: 16pt;
+  font-weight: 700;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.cram-sheet-kind {
+  font-size: 10pt;
+  color: #333333;
+}
+
+.cram-sheet-notice {
+  font-size: 10pt;
+  padding-top: 5pt;
+  color: #111111;
+  overflow-wrap: anywhere;
+}
+
+.cram-sheet-cols {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.25in;
+  padding-top: 6pt;
+}
+
+.cram-sheet-col {
+  width: 3.125in;
+  flex: 0 0 3.125in;
+  min-width: 0;
+}
+
+.cram-sheet-section {
+  font-size: 12pt;
+  font-weight: 700;
+  padding-top: 4pt;
+  padding-bottom: 2pt;
+  overflow-wrap: anywhere;
+}
+
+.cram-continued {
+  font-weight: 400;
+  font-size: 10pt;
+  color: #333333;
+}
+
+.cram-sheet-entry {
+  font-size: 11pt;
+  padding-bottom: 4pt;
+  overflow-wrap: anywhere;
+}
+
+.cram-sheet-term {
+  font-weight: 700;
+}
+
+.cram-sheet-footer {
+  margin-top: 6pt;
+  padding-top: 4pt;
+  border-top: 0.75pt solid #bdbdbd;
+  font-size: 9pt;
+  color: #333333;
+}
+
+.cram-sheet-url {
+  overflow-wrap: anywhere;
+}
+
+.cram-sheet-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12pt;
+}
+
+/* Stage 2: compact spacing at the preferred size. */
+.cram-sheet.type-compact,
+.cram-sheet.type-minimum {
+  line-height: 1.15;
+}
+
+.cram-sheet.type-compact .cram-sheet-entry,
+.cram-sheet.type-minimum .cram-sheet-entry {
+  padding-bottom: 2pt;
+}
+
+.cram-sheet.type-compact .cram-sheet-section,
+.cram-sheet.type-minimum .cram-sheet-section {
+  padding-top: 3pt;
+  padding-bottom: 1pt;
+}
+
+/* Stage 3+: minimum readable typography (never below 10pt body / 9pt meta). */
+.cram-sheet.type-minimum .cram-sheet-title { font-size: 14pt; }
+.cram-sheet.type-minimum .cram-sheet-section { font-size: 11pt; }
+.cram-sheet.type-minimum .cram-sheet-entry { font-size: 10pt; }
+.cram-sheet.type-minimum .cram-sheet-id { font-size: 9pt; }
+
+@media print {
+  html.trss-cram-open,
+  html.trss-cram-open body {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #111111 !important;
+  }
+
+  html.trss-cram-open .app-viewport {
+    display: none !important;
+  }
+
+  html.trss-cram-open .cram-print-sheet {
+    display: block !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  html.trss-cram-open .cram-sheet,
+  html.trss-cram-open .cram-sheet * {
+    color: #111111 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+
+  html.trss-cram-open .cram-sheet-id,
+  html.trss-cram-open .cram-sheet-kind,
+  html.trss-cram-open .cram-continued,
+  html.trss-cram-open .cram-sheet-footer,
+  html.trss-cram-open .cram-sheet-footer * {
+    color: #333333 !important;
+  }
+
+  html.trss-cram-open .cram-measure-host {
+    display: none !important;
+  }
+}
+
+/* =====================================================================
+   Fullscreen Review / Projection Mode (TRSS Candidate 3, SPEC 3 v1.0).
+   Entry buttons ship with the `hidden` attribute and are revealed only by
+   fullscreen-review.js, so they are absent without JavaScript. The overlay
+   is created by script, covers the viewport (native fullscreen when the
+   browser allows it) and never prints. No animations or transitions.
+   ===================================================================== */
+.fsr-open-btn {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px 8px;
+  min-height: 44px;
+  padding: 9px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid #94a3b8;
+  background: var(--surface);
+  color: var(--text-main);
+  font: inherit;
+  font-weight: 700;
+  font-size: 0.95rem;
+  cursor: pointer;
+  text-align: center;
+}
+
+.fsr-open-btn:hover {
+  background: var(--surface-alt);
+  border-color: #64748b;
+}
+
+.fsr-open-btn:focus-visible {
+  outline: 3px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.fsr-open-sub {
+  flex-basis: 100%;
+  font-weight: 500;
+  font-size: 0.82rem;
+  color: #475569;
+}
+
+.fsr-open-btn[hidden],
+.fsr [hidden] {
+  display: none !important;
+}
+
+html.trss-fsr-open,
+html.trss-fsr-open body {
+  overflow: hidden;
+}
+
+.fsr {
+  --fsr-bg: #0b1120;
+  --fsr-text: #f8fafc;
+  --fsr-def: #e2e8f0;
+  --fsr-muted: #cbd5e1;
+  --fsr-btn-bg: #1e293b;
+  --fsr-btn-text: #f8fafc;
+  --fsr-btn-border: #94a3b8;
+  --fsr-primary-bg: #93c5fd;
+  --fsr-primary-text: #0b1120;
+  --fsr-focus: #fde047;
+  --fsr-panel: #111a2e;
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  background: var(--fsr-bg);
+  color: var(--fsr-text);
+  font-family: var(--font-family);
+  overflow: hidden;
+}
+
+.fsr.fsr-theme-light {
+  --fsr-bg: #ffffff;
+  --fsr-text: #0f172a;
+  --fsr-def: #1e293b;
+  --fsr-muted: #334155;
+  --fsr-btn-bg: #f1f5f9;
+  --fsr-btn-text: #0f172a;
+  --fsr-btn-border: #475569;
+  --fsr-primary-bg: #1d4ed8;
+  --fsr-primary-text: #ffffff;
+  --fsr-focus: #c2410c;
+  --fsr-panel: #f8fafc;
+}
+
+.fsr-frame {
+  position: relative;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  height: 100%;
+  width: 100%;
+  max-width: 1600px;
+  margin: 0 auto;
+  padding: clamp(10px, 2vh, 28px) clamp(10px, 3vw, 48px);
+  gap: clamp(8px, 1.6vh, 20px);
+}
+
+.fsr-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 16px;
+  min-width: 0;
+}
+
+.fsr-heading {
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.fsr-title {
+  margin: 0;
+  font-size: clamp(1rem, 1.5vw, 1.4rem);
+  font-weight: 800;
+  color: var(--fsr-text);
+}
+
+.fsr-context {
+  margin: 2px 0 0;
+  font-size: clamp(0.9rem, 1.4vw, 1.3rem);
+  color: var(--fsr-muted);
+  overflow-wrap: anywhere;
+}
+
+.fsr-top-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fsr-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 8px 16px;
+  border-radius: 10px;
+  border: 2px solid var(--fsr-btn-border);
+  background: var(--fsr-btn-bg);
+  color: var(--fsr-btn-text);
+  font: inherit;
+  font-size: clamp(0.95rem, 1.4vw, 1.3rem);
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.fsr-btn-quiet {
+  font-size: clamp(0.9rem, 1.1vw, 1.1rem);
+}
+
+.fsr-btn-primary {
+  background: var(--fsr-primary-bg);
+  border-color: var(--fsr-primary-bg);
+  color: var(--fsr-primary-text);
+}
+
+.fsr-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.fsr-btn:focus-visible,
+.fsr-card:focus-visible,
+.fsr-title:focus-visible,
+.fsr [tabindex="-1"]:focus-visible {
+  outline: 4px solid var(--fsr-focus);
+  outline-offset: 3px;
+}
+
+.fsr-stage {
+  display: flex;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  /* Room for the 4px + 3px focus ring inside the scroll clip. */
+  padding: 8px;
+}
+
+.fsr-card {
+  margin: auto;
+  width: 100%;
+  max-width: 1400px;
+  padding: clamp(8px, 2vh, 24px) clamp(4px, 2vw, 32px);
+  text-align: center;
+  border-radius: 16px;
+}
+
+.fsr-progress {
+  margin: 0 0 clamp(8px, 2vh, 24px);
+  font-size: clamp(0.95rem, 1.6vw, 1.5rem);
+  font-weight: 700;
+  color: var(--fsr-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.fsr-term {
+  margin: 0;
+  font-size: clamp(1.75rem, min(6vw, 10vh), 6rem);
+  font-weight: 800;
+  line-height: 1.15;
+  color: var(--fsr-text);
+  overflow-wrap: break-word;
+  hyphens: manual;
+}
+
+.fsr-def-wrap {
+  margin-top: clamp(12px, 3.5vh, 44px);
+}
+
+.fsr-def {
+  margin: 0 auto;
+  max-width: 60ch;
+  font-size: clamp(1.15rem, min(3.2vw, 5.5vh), 3.25rem);
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--fsr-def);
+  overflow-wrap: break-word;
+}
+
+.fsr-def-hint {
+  margin: 0;
+  font-size: clamp(0.95rem, 1.5vw, 1.4rem);
+  font-style: italic;
+  color: var(--fsr-muted);
+}
+
+.fsr-nav {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(6px, 1.5vw, 20px);
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+}
+
+.fsr-nav .fsr-btn {
+  min-height: clamp(48px, 7vh, 72px);
+  padding: 8px clamp(6px, 1.2vw, 18px);
+}
+
+.fsr-confirming .fsr-top,
+.fsr-confirming .fsr-stage,
+.fsr-confirming .fsr-nav {
+  opacity: 0.25;
+  pointer-events: none;
+}
+
+.fsr-confirm {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(92%, 600px);
+  max-height: 92%;
+  overflow-y: auto;
+  padding: clamp(16px, 3vw, 32px);
+  border-radius: 16px;
+  border: 2px solid var(--fsr-btn-border);
+  background: var(--fsr-panel);
+  color: var(--fsr-text);
+  text-align: center;
+}
+
+.fsr-confirm-title,
+.fsr-done-title,
+.fsr-error-title {
+  margin: 0 0 10px;
+  font-size: clamp(1.3rem, 2.6vw, 2.4rem);
+  font-weight: 800;
+}
+
+.fsr-confirm-text,
+.fsr-error-text,
+.fsr-done-note {
+  margin: 0 0 18px;
+  font-size: clamp(1rem, 1.7vw, 1.5rem);
+  color: var(--fsr-def);
+  line-height: 1.4;
+}
+
+.fsr-confirm-actions,
+.fsr-done-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}
+
+.fsr-done,
+.fsr-error {
+  grid-row: 2 / 4;
+  align-self: center;
+  justify-self: center;
+  width: min(100%, 760px);
+  max-height: 100%;
+  overflow-y: auto;
+  text-align: center;
+  padding: 8px;
+}
+
+.fsr-done-icon {
+  display: block;
+  font-size: clamp(2rem, 5vw, 4rem);
+  line-height: 1;
+  margin-bottom: 8px;
+  color: var(--fsr-muted);
+}
+
+.fsr-done-count {
+  margin: 0 0 6px;
+  font-size: clamp(1.8rem, 4.5vw, 4rem);
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.fsr-done-actions {
+  flex-direction: column;
+  align-items: stretch;
+  max-width: 420px;
+  margin: 0 auto;
+}
+
+.fsr-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 520px) {
+  .fsr-top-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .fsr-top-actions .fsr-btn {
+    padding: 6px 4px;
+    font-size: 0.85rem;
+  }
+
+  .fsr-nav .fsr-btn {
+    font-size: 0.95rem;
+    padding: 6px 4px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fsr,
+  .fsr * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+@media print {
+  .fsr,
+  .fsr-open-btn {
+    display: none !important;
+  }
+
+  html.trss-fsr-open,
+  html.trss-fsr-open body {
+    overflow: visible !important;
   }
 }

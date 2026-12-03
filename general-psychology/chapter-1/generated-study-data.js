@@ -17,6 +17,6 @@ window.CH1_STUDY_DATA = {
     "How Did the Science of Psychology Begin?",
     "Why Is Psychology a Hub Science?"
   ],
-  "generatedAt": "2026-10-01T21:49:52.095269+00:00",
-  "generator": "trss-generator (HeuristicCardGenerator+curate)"
+  "generatedAt": "2026-12-03T19:49:45.421952+00:00",
+  "generator": "trss-generator (HeuristicCardGenerator+curate, 2026-10-02 extraction-quality pass)"
 };

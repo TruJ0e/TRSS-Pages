@@ -1,0 +1,12 @@
+{
+  "_todo": "TBD: Truman or an authorized tutor must replace the null exam date and confirm the timezone, wording, and academic calendar before the countdown can appear.",
+  "timeZone": "America/Chicago",
+  "calendar": null,
+  "exams": [
+    {
+      "id": "exam-2",
+      "label": "Exam 2",
+      "date": null
+    }
+  ]
+}

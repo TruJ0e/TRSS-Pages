@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
 <meta name="description" content="TRSS — TruReview Student Studier: Chapter 1 Why Does the Field of Psychology Matter to Me? interactive study guide with scaffolded flashcards and application practice quizzes." />
 <title>Chapter 1: Why Does the Field of Psychology Matter to Me? — TRSS Study Guide</title>
-<link rel="stylesheet" href="reference.css" />
+<link rel="stylesheet" href="reference.css?v=d9ac413c5821" />
 </head>
 <body>
 <div class="app-viewport">
@@ -70,14 +70,14 @@
             <div class="launcher-card">
               <div class="launcher-header">
                 <span class="launcher-icon">📝</span>
-                <span class="badge badge-accent">112 Questions</span>
+                <span class="badge badge-accent">84 Questions</span>
               </div>
               <h3 class="launcher-title">Practice Quiz</h3>
               <p class="launcher-desc">
                 3 scenario-based questions per study item designed to test actual application and conceptual distinctions, complete with real-time feedback and cues.
               </p>
               <a href="./?mode=quiz" class="btn-primary launcher-btn" id="launchQuizBtn">
-                Start Practice Quiz (112) →
+                Start Practice Quiz (84) →
               </a>
             </div>
           </div>
@@ -99,6 +99,7 @@
 
         </div>
       </section>
+
     <section id="studyView" class="page-view hidden">
       <header class="app-header">
         <div class="branding">
@@ -117,11 +118,12 @@
           </button>
           <button id="modeQuizBtn" class="mode-btn" role="tab" aria-selected="false" type="button">
             <span class="mode-icon">📝</span>
-            <span>Practice Quiz <span class="tab-count">(112)</span></span>
+            <span>Practice Quiz <span class="tab-count">(84)</span></span>
           </button>
         </div>
 
         <div class="header-actions">
+          <button type="button" class="action-btn cram-open-study" id="cramOpenStudyBtn" data-cram-open aria-label="Cram Sheet: one-page printable chapter summary">📄 Cram Sheet</button>
           <button id="shuffleBtn" type="button" title="Shuffle items" class="action-btn">🔀 Shuffle</button>
           <button id="resetBtn" type="button" title="Reset all progress" class="action-btn ghost">Reset</button>
         </div>
@@ -273,6 +275,10 @@
 
           <!-- Flashcard Control Actions -->
           <div class="workspace-actions">
+            <button type="button" class="fsr-open-btn fsr-open-study" id="fsrOpenStudyBtn" data-fsr-open hidden>
+              <span class="fsr-open-icon" aria-hidden="true">⛶</span>
+              <span class="fsr-open-text">Fullscreen Review</span>
+            </button>
             <div class="nav-buttons" aria-label="Card navigation">
               <button id="fcPrevBtn" type="button" class="btn-nav" title="Previous card (Left arrow)">
                 ← Previous
@@ -290,7 +296,7 @@
             <div class="quiz-card">
               <div class="quiz-header">
                 <span id="quizCategoryBadge" class="badge badge-muted">Category</span>
-                <span id="quizQuestionNumber" class="card-counter">1 / 112</span>
+                <span id="quizQuestionNumber" class="card-counter">1 / 84</span>
               </div>
 
               <div class="quiz-prompt-box">
@@ -331,6 +337,27 @@
         </section>
       </div>
     </section>
+
+    <!-- Chapter Cram Sheet (Candidate 2): read-only summary of the same card data. -->
+    <section id="cramView" class="page-view hidden" aria-labelledby="cramHeading">
+      <div class="view-container cram-screen">
+        <header id="cramHead" class="cram-head"></header>
+        <div class="cram-toolbar" role="group" aria-label="Cram sheet actions">
+          <button type="button" class="btn-primary cram-print-btn" id="cramPrintBtn" disabled aria-disabled="true" aria-describedby="cramPrintHelp cramPrintAdvice">
+            <span aria-hidden="true">🖨️</span> Print / Save as PDF
+          </button>
+          <button type="button" class="cram-back-btn" id="cramBackBtn">Back to Chapter</button>
+        </div>
+        <p id="cramStatus" class="cram-status" role="status" aria-live="polite">Preparing cram sheet…</p>
+        <p id="cramPrintHelp" class="cram-print-help" hidden></p>
+        <p id="cramPrintAdvice" class="cram-print-advice">
+          Designed for US Letter paper, portrait, 100% scale, with default margins. Check that the print preview shows exactly one page.
+          If your browser adds its own headers and footers, turn them off in the print settings. Other paper sizes or scaling are not guaranteed to fit on one page.
+        </p>
+        <article id="cramDoc" class="cram-doc"></article>
+        <p class="cram-full-link"><a id="cramFullChapterLink" href="./?mode=flashcards" hidden>Review every term and definition in Flashcards →</a></p>
+      </div>
+    </section>
   </main>
 
   <!-- TRSS Ad Slot: footer/bottom placement only. Never inside flashcard or quiz study UI. -->
@@ -360,13 +387,19 @@
   </footer>
 </div>
 
+<!-- Print-only cram sheet; filled by cram-sheet.js, hidden from assistive tech (the on-screen #cramDoc is the accessible version). -->
+<div id="cramPrintSheet" class="cram-print-sheet" aria-hidden="true"></div>
+
 <!-- Chapter config + card data + study runtime -->
 <script>
-window.TRSS_CHAPTER = { num: 1, title: "Why Does the Field of Psychology Matter to Me?", prefix: "CH1", course: "general-psychology" };
+window.TRSS_CHAPTER = { num: 1, title: "Why Does the Field of Psychology Matter to Me?", prefix: "CH1", course: "general-psychology", courseName: "General Psychology", canonicalUrl: "https://trss.trujoedigital.com/general-psychology/chapter-1/" };
 </script>
-<script src="core-cards.js"></script>
-<script src="lesson-cards.js"></script>
-<script src="extra-cards.js"></script>
-<script src="study.js?v=b75ed2e1"></script>
+<script src="core-cards.js?v=d9ac413c5821"></script>
+<script src="lesson-cards.js?v=d9ac413c5821"></script>
+<script src="extra-cards.js?v=d9ac413c5821"></script>
+<script src="exam-countdown.js?v=d9ac413c5821"></script>
+<script src="cram-sheet.js?v=d9ac413c5821"></script>
+<script src="fullscreen-review.js?v=d9ac413c5821"></script>
+<script src="study.js?v=d9ac413c5821"></script>
 </body>
 </html>
