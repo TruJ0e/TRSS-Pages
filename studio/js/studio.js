@@ -476,7 +476,7 @@ function captureExplanationBlock(pageText, term, initialDef, pageTextLower) {
   const textBlock = after;
 
   // Split into sentences
-  const rawSents = textBlock.match(/[^.!?]+[.!?]+/g) || [];
+  const rawSents = autodraftBlockSentences(textBlock);
   const related = [];
   const backrefRe = /^(it|this|these|those|such|this form|this type|this kind|the process|the theory|the phenomenon|the concept)\b/i;
   const newRefRe = /^(this|that)\s+(new|other|another)\b/i; // "this new perspective" = different concept
@@ -485,6 +485,7 @@ function captureExplanationBlock(pageText, term, initialDef, pageTextLower) {
   // "it may be farther down that ties back to the topic")
   // Don't stop at first unrelated; collect related ones in source order.
   let unrelatedStreak = 0;
+  let prevRelated = false;
   for (const raw of rawSents.slice(0, 40)) {
     const clean = raw.trim().replace(/\s+/g, " ");
     if (clean.length < 20 || clean.length > 400) continue;
@@ -499,6 +500,13 @@ function captureExplanationBlock(pageText, term, initialDef, pageTextLower) {
     const mentionsTermHere = termWords.some(w => clean.toLowerCase().includes(w));
     if (wcount >= 2 && wcount <= 8 && isTitleCase && noEndPunct && !hasVerb && !mentionsTermHere) {
       break; // Standalone header = new topic, stop block capture
+    }
+    // HARD STOP at the next glossary entry: "Cognitive psychology: ..."
+    // begins a different term's definition, never this term's elaboration.
+    const geM = /^([^:\n]{2,70}?)\s*[:\u2013\u2014-]\s+(.{15,})$/.exec(clean);
+    if (geM) {
+      const geTerm = autodraftBaseTerm(geM[1]).replace(/\*\*/g, "").trim();
+      if (geTerm && geTerm.toLowerCase() !== termLower && autodraftTermOk(geTerm)) break;
     }
     const normSent = clean.toLowerCase().replace(/[^a-z0-9\s]/g, "").replace(/\s+/g, " ").trim();
     // Skip if already in initialDef (deduplication)
@@ -520,15 +528,21 @@ function captureExplanationBlock(pageText, term, initialDef, pageTextLower) {
     const isComparative = /\bthan\s+(is\s+)?(the\s+)?(traditional\s+)?/i.test(clean) && termWords.some(w => clean.toLowerCase().includes(w));
     const isCont = /\b(is characterized by|includes|involves?|consists of|typically|usually|often|for example|for instance)\b/i.test(clean);
     const mentions = fullPhrase || (isBackref && singleMention) || (isCont && singleMention);
+    // Elliptical continuation: a subject-less verb-led sentence directly
+    // after a related one continues its subject ("Developed
+    // structuralism, which breaks..." after Wundt's entry).
+    const isElliptical = prevRelated && /^[A-Z][a-z]+ed\b/.test(clean);
     if (isComparative) continue; // contrasting, not elaborating
-    if (!mentions && !isBackref && !isCont) {
+    if (!mentions && !isBackref && !isCont && !isElliptical) {
       unrelatedStreak++;
+      prevRelated = false;
       // Stop only after 5 consecutive unrelated (likely moved on for good)
       // Allows tie-backs farther down with unrelated content between
       if (unrelatedStreak >= 5) break;
       continue;
     }
     unrelatedStreak = 0; // reset on related sentence
+    prevRelated = true;
     related.push(clean);
     const totalLen = initialDef.length + related.join(" ").length;
     if (totalLen > 1000) break;
@@ -566,6 +580,19 @@ const AUTODRAFT_VERBS = new Set(
 // ("Biological Psychology If you" is not a flashcard term).
 const AUTODRAFT_PRONOUNS = new Set(
   "i me my mine we us our ours you your yours he him his she her hers it its they them their theirs".split(" "));
+
+// Sentences never span blank lines: a heading/title line (no terminal
+// punctuation) must not glue onto the next paragraph's first sentence
+// and land in a card back ("Culture and Diversity as ... Psychology:"
+// + the following glossary sentence).
+function autodraftBlockSentences(text) {
+  const out = [];
+  for (const block of String(text == null ? "" : text).split(/\n\s*\n/)) {
+    const m = block.match(/[^.!?]+[.!?]+/g);
+    if (m) out.push(...m);
+  }
+  return out;
+}
 
 function autodraftSentences(text) {
   const out = [];
@@ -613,7 +640,7 @@ function autodraftBaseTerm(t) {
     .replace(/\s+/g, " ").trim();
 }
 
-function autodraftTermOk(term) {
+function autodraftTermOk(term, opts) {
   if (!term) return false;
   if (term.length > 70) return false;
   if (/[:;]/.test(term)) return false;   // glossary/heading artifact, not a term
@@ -652,7 +679,11 @@ function autodraftTermOk(term) {
   // Single-word terms allowed (Melatonin, Gestalt, etc.) - ranking will sort by quality
   if (/\u0099|\u2019What/i.test(term)) return false; // encoding artifact + "What"
   if (/\bvarious\b/i.test(term)) return false;                      // "Scientists from various fields"
-  if (/^[A-Z][a-z]+\s+and\s+[A-Za-z]+$/.test(term)) return false;      // "Geology and psychology" / "Sleep and Dreams": two nouns, no head
+  // "Geology and psychology" / "Sleep and Dreams": two nouns, no head.
+  // But a person pair credited with a discovery/study ("Craik and
+  // Tulving") is a real card; push() passes opts.personPair when both
+  // sides are person names and the definition credits them.
+  if (/^[A-Z][a-z]+\s+and\s+[A-Za-z]+$/.test(term) && !(opts && opts.personPair)) return false;
   // Reject terms with repeated words: "Consciousness Consciousness", "Dreams Sleep" (mash)
   const termWordsLower = term.toLowerCase().split(/\s+/).map(w => w.replace(/[^a-z]/g, ""));
   const uniqueWords = new Set(termWordsLower.filter(w => w.length > 2));
@@ -674,8 +705,12 @@ function autodraftTermOk(term) {
   // from chunk boundaries or missing spaces
   if (/[a-z][A-Z]/.test(term)) return false;
   // FRAGMENT REJECTION (2026-10-06): structural tells of sentence fragments
-  // Present participle starter: "Accompanying the criticism..." is a clause
-  if (/^[A-Za-z]+ing\b/.test(words[0]) && words.length > 1) return false;
+  // Present participle starter: "Accompanying the criticism..." is a clause.
+  // But a gerund heading a noun phrase ("Working memory", "forgetting
+  // curve") is a real term: only reject when the next word is a
+  // determiner/preposition/pronoun.
+  if (/^[A-Za-z]+ing\b/.test(words[0]) && words.length > 1 &&
+      /^(the|a|an|this|that|these|those|of|in|on|for|with|by|from|at|to|it|they|he|she|we|you)$/i.test(words[1])) return false;
   // Extended preposition starters: "within more individualist..."
   if (/^(within|between|among|through|during|without|under|over|against|across|along|toward|towards|despite|including)\b/i.test(term)) return false;
   // -ly adverb starter (lowercase): "roughly comparable..." is a qualifier
@@ -810,8 +845,89 @@ function extractGlossaryDrafts(fullText, push, srcPage) {
 /* Extract candidate {term, simple, src} pairs from reader pages.
  * pages: [{n, text, src?}] — same shape renderReader takes. */
 function extractDrafts(pages) {
+  // Markdown heading lines are structure, not definitional prose. Left in,
+  // sentence splitting glues a heading (no terminal punctuation) onto the
+  // next sentence and the raw heading lands in a card back verbatim
+  // ("# Culture and Diversity as ..."). Strip them from the extraction
+  // copy only; reader text is untouched.
+  pages = (pages || []).map((p) => p && typeof p.text === "string"
+    ? { ...p, text: p.text.replace(/^\s*#{1,6}\s+.*$/gm, " ") }
+    : p);
   const drafts = [];
   const seen = new Set();
+  // GLOSSARY WINS (2026-12-03): terms defined in a glossary block or as
+  // "Term: definition" units are claimed BEFORE the noun-first pass, so a
+  // noun-first draft can never shadow the glossary card for the same term
+  // (the glossary pass runs later and used to lose the seen-set race).
+  const glossaryTerms = new Set();
+  const isDefinitionalGloss = (term, def) => {
+    const d = String(def || "").replace(/\*\*/g, "").trim();
+    const dl = d.toLowerCase();
+    const t = String(term || "").replace(/\*\*/g, "").trim().toLowerCase();
+    if (!d || !t) return false;
+    if (dl.startsWith(t)) return true;
+    if (dl.includes(t)) return true; // "developed functionalism, an approach..."
+    if (/\bdefinition of\b/i.test(d)) return true;
+    if (/^(a|an|the)\s+/i.test(d)) {
+      if (/\b(that|which|including|consisting)\b/i.test(d)) return true;
+      if (/\bof\b/i.test(d.slice(0, 60))) return true;
+      if (t.split(/\s+/).some((w) => w.length > 3 && dl.includes(w))) return true;
+    }
+    // "Any consequence that increases..." is the same definitional shape
+    // with a universal opener. Require the relative-clause complement (or
+    // a term mention) so label lines like "Warning: Any use of this
+    // equipment..." / "Note: Any of the following..." stay non-definitional.
+    if (/^any\s+/i.test(d)) {
+      if (/\b(that|which|including|consisting)\b/i.test(d)) return true;
+      if (t.split(/\s+/).some((w) => w.length > 3 && dl.includes(w))) return true;
+    }
+    return false;
+  };
+  try {
+    const fullGlossText = (pages || []).map((pg) => String((pg && pg.text) || "")).join("\n\n");
+    const glossRuns = glossaryRuns(extractGlossaryEntries(fullGlossText));
+    for (const r of glossRuns) {
+      if (r.every((e) => glossTermLike(e.content))) {
+        for (const e of r) glossaryTerms.add(e.content.replace(/\s+/g, " ").trim().toLowerCase());
+      }
+    }
+    const glossColonRe = /^([^:\n]{2,70}?)\s*[:\u2013\u2014-]\s+(.{15,})$/u;
+    // Attribution subjects ("Working memory, proposed by Baddeley, is...")
+    // belong to pattern extraction, which folds the attribution into the
+    // back; the noun-first pass would claim them with a raw sentence.
+    const attrSubjRe = /([A-Z][A-Za-z ]{2,50}?),\s*(?:proposed|introduced|described|developed|created|founded|discovered|named)\s+by\s+/g;
+    let asm;
+    while ((asm = attrSubjRe.exec(fullGlossText)) !== null) {
+      const at = autodraftBaseTerm(asm[1]).trim();
+      if (at && autodraftTermOk(at)) glossaryTerms.add(at.toLowerCase());
+    }
+    for (const pg of pages || []) {
+      for (const rawLine of String((pg && pg.text) || "").split(/\n/)) {
+        const gm = glossColonRe.exec(rawLine.trim());
+        if (gm) {
+          const gt = autodraftBaseTerm(gm[1]).replace(/\*\*/g, "").trim();
+          if (gt && autodraftTermOk(gt)) glossaryTerms.add(gt.toLowerCase());
+        }
+      }
+    }
+  } catch (e) { /* glossary pre-claim failed; noun-first proceeds unclaimed */ }
+  const personCards = new Map(); // last-name key → { key, idx, term }
+  // Person-like term → canonical last-name key, else null. Multi-word needs
+  // every word capitalized ("Gestalt psychology" is not a person);
+  // single capitalized words participate so "Pavlov" and "Ivan Petrovich
+  // Pavlov" resolve to the same person.
+  const personLast = (term) => {
+    const pw = term.split(/\s+/);
+    const normW = (w) => w.toLowerCase().replace(/[^a-z]/g, "");
+    if (pw.length >= 2 && pw.length <= 4 && pw.every((w) => /^[A-Z]/.test(w))) {
+      return normW(pw[pw.length - 1]);
+    }
+    // Single capitalized word with no digits ("Freud", "Wundt") — but not
+    // "Concept1" or "Figure2": digits mean it's a label, not a surname.
+    if (pw.length === 1 && /^[A-Z][a-z]+$/.test(term)) return normW(term);
+    return null;
+  };
+
 
   // ══════════════════════════════════════════════════════════════
   // STAGE 1: NOUN-FIRST EXTRACTION (Truman 2026-10-09)
@@ -1011,6 +1127,7 @@ function extractDrafts(pages) {
       const key = phrase.toLowerCase();
       if (_posCache[key]) return _posCache[key];
       const words = key.split(/\s+/).filter(w => w.length > 0);
+      const rawWords = phrase.split(/\s+/).filter(w => w.length > 0);
       let tags;
       // Try compromise.js for real POS tagging
       try {
@@ -1051,12 +1168,18 @@ function extractDrafts(pages) {
         // 3rd-person singular verbs: "floats", "sinks", "displaces", "travels"
         // General rule (morphology, not word list): NOUN/ADJ + word ending in 's' = VERB,
         // unless it's a clear plural noun pattern.
-        function isThirdPersonVerb(word, prevTag) {
+        function isThirdPersonVerb(word, prevTag, rawWord) {
           if (!['NOUN', 'ADJ'].includes(prevTag)) return false;
           const cw = word.replace(/[^a-z]/g, '');
           if (!/s$/.test(cw) || cw.length < 4) return false;
           if (/ss$/.test(cw)) return false;
           if (/(ions|ations|ies|ves|oes|xes|ches|shes|sses)$/.test(cw)) return false;
+          // Latin/Greek -s nouns and plurals whose -s is not a verb ending:
+          // nucleus, analysis, rhythms, neurons, Ebbinghaus.
+          if (/(us|is|ics|ms|ns)$/.test(cw)) return false;
+          // Capitalized words mid-phrase are names ("William James",
+          // "Carl Rogers"), not verbs.
+          if (rawWord && /^[A-Z]/.test(rawWord)) return false;
           // Note: "ers|ors|ists" removed (2026-10-10): in NOUN+WORD-s context, "refers"/"offers"
           // are verbs, not plural nouns. Plural agent nouns have DET prev, not NOUN/ADJ.
           return true;
@@ -1072,6 +1195,9 @@ function extractDrafts(pages) {
           if (ADV.has(cw)) return 'ADV';
           if (/ly$/.test(cw) && cw.length > 5) return 'ADV';
           if (/^(un|in|im|dis|non)/.test(cw) && /(able|ible|ive|ous|al|ic)$/.test(cw)) return 'ADJ';
+          // -al nominalizations are nouns ("retrieval", "arrival",
+          // "refusal", "survival"), not adjectives, despite the suffix.
+          if (/(ieval|ival|usal|osal)$/.test(cw)) return 'NOUN';
           if (/(ic|al|ous|ive|ary|ful|less)$/.test(cw) && cw.length > 4) return 'ADJ';
           if (/ed$/.test(cw) && cw.length > 4) return 'VERB'; // past tense
           if (/ing$/.test(cw) && cw.length > 5) return 'VERB_ING'; // may be gerund-noun
@@ -1094,13 +1220,18 @@ function extractDrafts(pages) {
           if (t === 'VERB_ING') {
             const w = words[i].replace(/[^a-z]/g, '');
             if (GERUND_NOUNS.has(w)) return 'NOUN';
+            // Gerund heading a noun compound ("Working memory",
+            // "forgetting curve") is the modifier, not a verb.
+            if (withInfinitives[i + 1] === 'NOUN') return 'NOUN';
+            // Capitalized -ing words are names ("Tulving"), not verbs.
+            if (rawWords[i] && /^[A-Z]/.test(rawWords[i])) return 'NOUN';
             return 'VERB';
           }
           if (t === 'NOUN' && i > 0) {
             // Look back past ADV/CONJ to find the subject noun
             let prevIdx = i - 1;
             while (prevIdx >= 0 && ['ADV', 'CONJ'].includes(withInfinitives[prevIdx])) prevIdx--;
-            if (prevIdx >= 0 && isThirdPersonVerb(words[i], withInfinitives[prevIdx])) return 'VERB';
+            if (prevIdx >= 0 && isThirdPersonVerb(words[i], withInfinitives[prevIdx], rawWords[i])) return 'VERB';
           }
           return t;
         });
@@ -1128,12 +1259,19 @@ function extractDrafts(pages) {
       // No NEG, PRON as head
       if (tags.includes('NEG')) return false;
       // CONJ must be between nouns: check pattern
+      const phraseWords = phrase.split(/\s+/);
       for (let i = 0; i < tags.length; i++) {
         if (tags[i] === 'CONJ') {
-          // Need NOUN before (or ADJ+NOUN) and NOUN after
+          // Need NOUN before (or ADJ+NOUN) and NOUN after. A capitalized
+          // name mis-tagged ADJ by compromise ("Aserinsky") still counts
+          // as a name side of a person pair.
           const before = tags.slice(0, i);
           const after = tags.slice(i + 1);
-          if (!before.includes('NOUN') || !after.includes('NOUN')) return false;
+          const beforeOk = before.includes('NOUN') ||
+            (before.length === 1 && before[0] === 'ADJ' && /^[A-Z]/.test(phraseWords[i - 1] || ''));
+          const afterOk = after.includes('NOUN') ||
+            (after.length === 1 && after[0] === 'ADJ' && /^[A-Z]/.test(phraseWords[i + 1] || ''));
+          if (!beforeOk || !afterOk) return false;
         }
         if (tags[i] === 'PREP') {
           // Need NOUN after the preposition
@@ -1179,7 +1317,7 @@ function extractDrafts(pages) {
           capFreq[clean] = (capFreq[clean] || 0) + 3;
           // Mark as list-noun: the list sentence IS its definition (bypasses verb-score)
           listNouns[clean.toLowerCase()] = cm2[0].replace(/\s+/g, ' ').trim().slice(0, 300);
-          seen.add(clean.toLowerCase());
+          if (!glossaryTerms.has(clean.toLowerCase())) seen.add(clean.toLowerCase());
         }
       }
     } catch(e) {}
@@ -1190,6 +1328,18 @@ function extractDrafts(pages) {
       // Single-occurrence terms allowed if they have a strong definitional sentence
       if (freq < 1) continue;
       // List-nouns: already in seen, create card directly with list sentence
+      if (glossaryTerms.has(phrase.toLowerCase())) continue; // glossary card wins
+      // A prose restatement led by a glossary-claimed single word
+      // ("Encoding converts sensory input into...") is the glossary term
+      // in a sentence, not a separate compound term. Carding it creates a
+      // junk compound that verb-trim later collapses onto the glossary
+      // word, where first-wins dedup lets it shadow the glossary card.
+      const pw0 = phrase.split(/\s+/);
+      if (pw0.length > 1 && (glossaryTerms.has(pw0[0].toLowerCase()) ||
+          glossaryTerms.has(pw0[0].toLowerCase().replace(/[^a-z]/g, "")))) {
+        const tg0 = classifyWords(phrase);
+        if (tg0[1] && tg0[1].tag === 'VERB') continue;
+      }
       const listSent = listNouns[phrase.toLowerCase()];
       if (listSent) {
         // List-nouns: source sentence IS from the text, mark verified by construction
@@ -1233,7 +1383,7 @@ function extractDrafts(pages) {
       }
       if (seen.has(phrase.toLowerCase())) continue;
       // Find sentence containing the phrase
-      const sents = fullTextN.match(/[^.!?]+[.!?]+/g) || [];
+      const sents = autodraftBlockSentences(fullTextN);
       let bestSent = null;
       let bestScore = 0;
       for (const s of sents) {
@@ -1244,40 +1394,39 @@ function extractDrafts(pages) {
         if (s.trim().toLowerCase().startsWith(phrase.toLowerCase().substring(0, 10))) score += 3; else if (s.trim().toLowerCase().indexOf(phrase.toLowerCase().substring(0, 10)) < 60 && s.trim().toLowerCase().indexOf(phrase.toLowerCase().substring(0, 10)) >= 0) score += 2;
         // Has a verb (any verb, not just our list)
         if (/\b(is|are|was|were|has|have|produces?|conducts?|synthesizes?|contains?|involves?|studies?|measures?|represents?|establishes?|states?|formulated?|predicted?|forms?|occurs?|proposes?|proposed?|explains?|includes?|calculates?|relates?)\b/i.test(s)) score += 2; else if (/\b\w+ed\b/.test(s)) score += 2; // generic past-tense verb
+        // Definitional position: "REM sleep with rapid eye movements..."
+        // (term as subject of a defining phrase) beats "discovered REM
+        // sleep" (term as object of a discovery verb) as the card back.
+        const pIdx = s.toLowerCase().indexOf(phrase.toLowerCase());
+        if (pIdx >= 0) {
+          const rest = s.slice(pIdx + phrase.length).trim();
+          if (/^(is|are|was|were|with|refers|means|involves|includes)\b/i.test(rest)) score += 4;
+          const prevText = s.slice(0, pIdx).trim();
+          if (/\b(discovered|found|observed|documented|described|introduced|proposed|developed|identified)\s*$/i.test(prevText)) score -= 2;
+        }
         if (score > bestScore) {
           bestScore = score;
           bestSent = s.trim();
         }
       }
       if (bestSent && bestScore >= 3) {
+        const pl1 = personLast(phrase);
+        if (pl1 && personCards.has(pl1)) continue; // fuller name already carded
         if (drafts.length < AUTODRAFT_CAP) {
           drafts.push({ term: phrase, simple: bestSent, src: "Page 1", srcSentence: bestSent });
+          if (pl1) personCards.set(pl1, { key: phrase.toLowerCase(), idx: drafts.length - 1, term: phrase });
           seen.add(phrase.toLowerCase());
-          // Block single-word fragments: "Covalent bonds" blocks "Covalent"
+          // Block single-word fragments: "Covalent bonds" blocks "Covalent".
+          // Never block a glossary-claimed word: "Developed structuralism"
+          // must not shadow the glossary's Structuralism card.
           for (const w of phrase.split(/\s+/)) {
-            if (w.length > 3) seen.add(w.toLowerCase());
+            if (w.length > 3 && !glossaryTerms.has(w.toLowerCase())) seen.add(w.toLowerCase());
           }
         }
       }
       if (drafts.length >= AUTODRAFT_CAP) break;
     }
   } catch (e) { /* noun-first pass failed */ }
-  const personCards = new Map(); // last-name key → { key, idx, term }
-  // Person-like term → canonical last-name key, else null. Multi-word needs
-  // every word capitalized ("Gestalt psychology" is not a person);
-  // single capitalized words participate so "Pavlov" and "Ivan Petrovich
-  // Pavlov" resolve to the same person.
-  const personLast = (term) => {
-    const pw = term.split(/\s+/);
-    const normW = (w) => w.toLowerCase().replace(/[^a-z]/g, "");
-    if (pw.length >= 2 && pw.length <= 4 && pw.every((w) => /^[A-Z]/.test(w))) {
-      return normW(pw[pw.length - 1]);
-    }
-    // Single capitalized word with no digits ("Freud", "Wundt") — but not
-    // "Concept1" or "Figure2": digits mean it's a label, not a surname.
-    if (pw.length === 1 && /^[A-Z][a-z]+$/.test(term)) return normW(term);
-    return null;
-  };
   const srcOf = (p) => {
     const base = typeof p.n === "number" ? "Page " + p.n : String(p.n);
     return p.src ? p.src + " · " + base : base;
@@ -1348,6 +1497,14 @@ function extractDrafts(pages) {
       for (const ns of nextSentences.slice(0, 3)) {
         const clean = ns.replace(/\*\*/g, "").trim();
         if (clean.length < 15 || clean.length > 300) continue;
+        // Stop at the next glossary entry: a following "Term: ..." unit
+        // defines a different term; absorbing it (keyword overlap makes
+        // it look related) pollutes this card's back.
+        const geM = /^([^:\n]{2,70}?)\s*[:\u2013\u2014-]\s+(.{15,})$/u.exec(clean);
+        if (geM) {
+          const geTerm = autodraftBaseTerm(geM[1]).replace(/\*\*/g, "").trim().toLowerCase();
+          if (geTerm && geTerm !== t.toLowerCase() && glossaryTerms.has(geTerm)) break;
+        }
         // Skip if already in definition (PowerPoint repeats bullets across slides - Truman 2026-10-08)
         const cleanNorm = clean.toLowerCase().replace(/[^a-z0-9\s]/g, "").replace(/\s+/g, " ").trim();
         if (simpleNorm.includes(cleanNorm.slice(0, 40)) || cleanNorm.length < 10) continue;
@@ -1366,7 +1523,11 @@ function extractDrafts(pages) {
         const isContinuation = /\b(is characterized by|includes|involves?|consists of|refers to|means|occurs when|happens when|is based on|is associated with|typically|usually|often|specifically|in other words)\b/i.test(clean);
         // GPT Signal F: examples SHOULD be appended to definitions (were excluded before)
         const isExample = /\b(for example|for instance|such as|including|one example|an example)\b/i.test(clean);
-        if (refersBack || mentionsTerm || isContinuation || isExample) {
+        // Elliptical continuation: a subject-less verb-led sentence
+        // ("Developed structuralism, which breaks...") continues the
+        // current entry in textbook person/glossary blocks.
+        const isElliptical = /^[A-Z][a-z]+ed\b/.test(clean);
+        if (refersBack || mentionsTerm || isContinuation || isExample || isElliptical) {
           elaborations.push(clean);
           if (elaborations.length >= 2) break;
         } else if (!refersBack && !mentionsTerm) {
@@ -1378,7 +1539,12 @@ function extractDrafts(pages) {
       }
     }
     if (!/[.!?]$/.test(simple)) simple += ".";
-    if (!autodraftTermOk(t) || !autodraftDefOk(simple)) return false;
+    // Person pair credited with a discovery/study ("Craik and Tulving",
+    // "Aserinsky and Kleitman") is a real card, not two glued nouns.
+    const pairM = /^([A-Z][a-z]+)\s+and\s+([A-Z][a-z]+)$/.exec(t);
+    const personPair = !!pairM && !!personLast(pairM[1]) && !!personLast(pairM[2]) &&
+      /\b(found|discovered|proposed|developed|introduced|study|studies|19\d\d|20\d\d)\b/i.test(simple);
+    if (!autodraftTermOk(t, { personPair }) || !autodraftDefOk(simple)) return false;
     // ZERO-JUNK (Truman 2026-10-08): term must appear as a phrase in source text
     // "Dreams Sleep" and "Meditation Hypnosis" are mashes that don't exist in source.
     // Check each line separately to avoid false matches across newlines.
@@ -1397,8 +1563,10 @@ function extractDrafts(pages) {
     const key = t.toLowerCase();
     if (seen.has(key)) return false;
     // Single-word fragment of an already-claimed compound ("Gestalt" when
-    // "Gestalt psychology" is claimed) — the compound is the card.
-    if (t.split(/\s+/).length === 1) {
+    // "Gestalt psychology" is claimed) — the compound is the card. A
+    // glossary-claimed term is exempt: a junk compound in seen
+    // ("Developed structuralism") must not shadow the glossary card.
+    if (t.split(/\s+/).length === 1 && !glossaryTerms.has(key)) {
       for (const k of seen) {
         if (k !== key && k.split(/\s+/).length > 1 && k.split(/\s+/).indexOf(key) >= 0) return false;
       }
@@ -1539,7 +1707,7 @@ function extractDrafts(pages) {
   const glossPage = { n: "Glossary", src: pages && pages[0] ? pages[0].src : "" };
   extractGlossaryDrafts(
     (pages || []).map((p) => String((p && p.text) || "")).join("\n\n"),
-    (t, d) => push(t, d, glossPage), glossPage);
+    (t, d) => { if (push(t, d, glossPage)) { const a = drafts[drafts.length - 1]; if (a) a._glossary = true; } }, glossPage);
   for (const p of pages || []) {
     const text = String((p && p.text) || "").trim();
     if (!text) continue;
@@ -1565,9 +1733,14 @@ function extractDrafts(pages) {
     // half-meaning cards). Line-level second as a fallback; the seen-set
     // dedup keeps the first (fullest) match per term.
     const colonRe = /^([^:\n]{2,70}?)\s*[:\u2013\u2014-]\s+(.{15,})$/u;
-    for (const u of units) {
+    for (let ci = 0; ci < units.length; ci++) {
+      const u = units[ci];
       const m = colonRe.exec(u);
-      if (m) push(m[1], m[2], p);
+      // Pass following units so elaboration capture sees elliptical
+      // continuations ("Developed structuralism..." after Wundt's entry).
+      if (m && push(m[1], m[2], p, [units[ci + 1], units[ci + 2]].filter(Boolean)) && isDefinitionalGloss(m[1], m[2])) {
+        const a = drafts[drafts.length - 1]; if (a) a._glossary = true;
+      }
     }
     // Pasted text often arrives as one long line, so long lines are also
     // tried sentence-by-sentence (the whole-line match would swallow
@@ -1581,7 +1754,9 @@ function extractDrafts(pages) {
         : [l];
       for (const u of targets) {
         const m = colonRe.exec(u);
-        if (m) push(m[1], m[2], p);
+        if (m && push(m[1], m[2], p) && isDefinitionalGloss(m[1], m[2])) {
+          const a = drafts[drafts.length - 1]; if (a) a._glossary = true;
+        }
       }
     }
     // 2) definition sentences. The linking verb is restored so definitions
@@ -1733,7 +1908,10 @@ function extractDrafts(pages) {
         const yl = /^in\s+(\d{4})\s*,\s*(.+)$/i.exec(who);
         const yrNote = yl ? " [" + yl[1] + "]" : "";
         if (yl) who = yl[2];
-        done = push(m[3], m[2].toLowerCase() + " by " + who + ": " + m[4] + yrNote, p, nextSentences);
+        // Verbatim source sentence as the back: the synthesized
+        // "documented by X: ..." form never appears in the source, so
+        // the verification gate dropped the discovery card.
+        done = push(m[3], str.trim(), p, nextSentences);
       }
       if (!done && (m = defAsRe.exec(str))) done = push(m[1], m[1] + " is defined as " + m[2], p, nextSentences);
       if (!done && (m = defAsPlRe.exec(str))) done = push(m[1], m[1] + " are defined as " + m[2], p, nextSentences);
@@ -1752,7 +1930,10 @@ function extractDrafts(pages) {
             const im = /^(.*?)\s+(with|for|that|which|who|where|when)\s+(.+)$/i.exec(it);
             const iname = (im ? im[1] : it).replace(/^(the|a|an|and)\s+/i, "").trim();
             const idesc = im ? im[3].replace(/[.!?]+$/, "") : "";
-            push(iname, im ? im[2].toLowerCase() + " " + idesc + " (part of " + mainTerm + ")" : "part of " + mainTerm, p, nextSentences);
+            // Verbatim source sentence as the back: the synthesized
+            // "(part of X)" form never appears in the source, so the
+            // verification gate dropped every sub-card.
+            push(iname, str.trim(), p, nextSentences);
           }
         }
       }
@@ -1770,7 +1951,7 @@ function extractDrafts(pages) {
               const im2 = /^(.*?)\s+(with|for|that|which|who|where|when)\s+(.+)$/i.exec(it);
               const iname2 = (im2 ? im2[1] : it).replace(/^(the|a|an|and)\s+/i, "").trim();
               const idesc2 = im2 ? im2[3].replace(/[.!?]+$/, "") : "";
-              push(iname2, im2 ? im2[2].toLowerCase() + " " + idesc2 + " (part of " + mainTerm2 + ")" : "part of " + mainTerm2, p, nextSentences);
+              push(iname2, str.trim(), p, nextSentences);
             }
           }
         }
@@ -1882,7 +2063,8 @@ function extractDrafts(pages) {
   if (drafts.length < AUTODRAFT_CAP) {
     const seenTerms = new Set(drafts.map(d => d.term.toLowerCase()));
     for (const page of pages) {
-      const sentences = page.text.split(/(?<=[.!?])(?:\s+|(?=[A-Z]))/);
+      const sentences = String(page.text || "").split(/\n\s*\n/)
+        .flatMap((b) => b.split(/(?<=[.!?])(?:\s+|(?=[A-Z]))/));
       for (const sent of sentences) {
         if (drafts.length >= AUTODRAFT_CAP) break;
         const clean = sent.trim();
@@ -1948,7 +2130,7 @@ function extractDrafts(pages) {
     const NON_PERSON2 = /^(African American|Wikimedia Commons|Divine Light|Light Mission|New Age|United States|American Psychological|Psychological Association|Most Psychologists|Many Psychologists|Harvard University|Psychoanalysis Examined|Unconscious Mind)\b/i;
     // Common non-name second words (verbs, generic nouns)
     const NON_NAME2 = /^(Examined|Mind|University|Study|Studies|Theory|Psychology|Association|Commons|States)\b/i;
-    const allSents = fullText2.match(/[^.!?]+[.!?]+/g) || [];
+    const allSents = autodraftBlockSentences(fullText2);
     for (const sent of allSents) {
       const clean = sent.trim();
       if (clean.length < 30 || clean.length > 350) continue;
@@ -2013,7 +2195,7 @@ function extractDrafts(pages) {
     const normText3 = fullText3.toLowerCase().replace(/\s+/g, " ");
     const termFreq = {};
     const termSent = {};
-    const allSents3 = fullText3.match(/[^.!?]+[.!?]+/g) || [];
+    const allSents3 = autodraftBlockSentences(fullText3);
     // Extract candidate terms: bold terms, capitalized phrases, key noun phrases
     for (const sent of allSents3) {
       const clean = sent.trim();
@@ -2244,12 +2426,19 @@ function extractDrafts(pages) {
   } catch(e) {}
   // FINAL DEDUP (2026-10-09): Drop exact duplicates by normalized term (trimming can create dupes)
   try {
-    const seenTerms = new Set();
+    const seenTerms = new Map();
     const uniqueFiltered = [];
     for (const d of finalFiltered) {
       const nk = d.term.toLowerCase().replace(/[^a-z0-9]/g, "");
-      if (seenTerms.has(nk)) continue;
-      seenTerms.add(nk);
+      if (seenTerms.has(nk)) {
+        // Glossary card wins the dedup slot: a junk compound that
+        // verb-trim collapsed onto the glossary word must not shadow
+        // the glossary card just because it was pushed first.
+        const idx = seenTerms.get(nk);
+        if (d._glossary && !uniqueFiltered[idx]._glossary) uniqueFiltered[idx] = d;
+        continue;
+      }
+      seenTerms.set(nk, uniqueFiltered.length);
       uniqueFiltered.push(d);
     }
     finalFiltered.length = 0;
@@ -2268,7 +2457,10 @@ function extractDrafts(pages) {
     for (const d of finalFiltered) {
       const t = d.term.toLowerCase().replace(/[^a-z0-9]/g, "");
       const words = d.term.split(/\s+/);
-      if (words.length === 1 && t.length > 3) {
+      // Glossary cards are terms by construction, never fragments of a
+      // junk compound ("Developed functionalism" must not shadow the
+      // glossary's Functionalism).
+      if (words.length === 1 && t.length > 3 && !d._glossary) {
         // Single word: check if it's part of any multi-word term
         let isFragment = false;
         for (const mt of multiTerms) {
@@ -2339,7 +2531,7 @@ function extractDrafts(pages) {
     // Section labels: "Solution:", "Exercise:" - appear as labels followed by colon
     // General pattern: single capitalized word + colon at line start or after newline
     const tlow = termRaw.toLowerCase();
-    if (/^[A-Z][a-z]+$/.test(termRaw)) {
+    if (/^[A-Z][a-z]+$/.test(termRaw) && !d._glossary) {
       const labelPat = new RegExp('(^|\\n)\\s*' + tlow + '\\s*:', 'i');
       const fullTxt = pages.map(p => String(p.text || "")).join("\n");
       if (labelPat.test(fullTxt)) return false;
@@ -2357,7 +2549,13 @@ function extractDrafts(pages) {
     const words = term.split(/\s+/);
     if (words.length === 1) {
       const tagged = classifyWords(term);
-      if (tagged.length === 0 || tagged[0].tag !== 'NOUN') return false;
+      if (tagged.length === 0) return false;
+      if (tagged[0].tag !== 'NOUN' && !d._glossary) {
+        // An adjective-tagged single word that the text defines as a
+        // subject ("retrieval is...") is a term, not a modifier.
+        const defPatAdj = new RegExp('\\b' + tlower.replace(/[^a-z0-9]/g, '') + '\\s+(?:is|are|was|were|refers? to|means?)\\b', 'i');
+        if (!(tagged[0].tag === 'ADJ' && defPatAdj.test(fullTextForTrans))) return false;
+      }
       // Single common nouns need definitional context to be terms.
       // "land" is a noun, but if it's never defined ("Land is..."), it's not a term.
       // Check: does the text define it? (Term appears as subject of definitional verb)
