@@ -1776,7 +1776,16 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex="0"]:
     font-size: 0.72rem;
   }
 
+  /* Keep Cram Sheet reachable on phones; Shuffle/Reset stay desktop-only. */
   .header-actions {
+    display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .header-actions #shuffleBtn,
+  .header-actions #resetBtn {
     display: none;
   }
 
@@ -2011,9 +2020,15 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex="0"]:
     flex-shrink: 0;
   }
 
-  /* Flashcards on Mobile: Swipe replaces navigation buttons; workspace-actions completely hidden */
+  /* Flashcards on Mobile: swipe replaces Prev/Next, but Fullscreen Review must stay reachable. */
   #flashcardsWorkspace .workspace-actions {
-    display: none !important;
+    display: flex !important;
+    justify-content: center;
+    gap: 6px;
+  }
+
+  #flashcardsWorkspace .workspace-actions .nav-buttons {
+    display: none;
   }
 
   .nav-buttons {

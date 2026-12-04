@@ -221,17 +221,40 @@
     mount.replaceChildren(eyebrow, body, note);
   }
 
+  // Schedule probe must fail closed on a hung network instead of leaving the
+  // countdown pending forever (phones on flaky radios were the trigger).
+  const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
+
+  function probeSignal(timeoutMs) {
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      return AbortSignal.timeout(timeoutMs);
+    }
+    if (typeof AbortController !== "function") return undefined;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    if (typeof timer === "object" && typeof timer.unref === "function") timer.unref();
+    controller.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+    return controller.signal;
+  }
+
   function init(options = {}) {
     if (typeof document === "undefined" || typeof fetch !== "function") return null;
     const mount = document.getElementById(options.mountId || "examCountdown");
     if (!mount) return null;
     const scheduleUrl = options.scheduleUrl || "exam-schedule.json";
+    const probeTimeoutMs = Number.isFinite(options.probeTimeoutMs)
+      ? options.probeTimeoutMs
+      : DEFAULT_PROBE_TIMEOUT_MS;
     let stopped = false;
 
     async function refresh() {
       if (stopped) return;
       try {
-        const response = await fetch(scheduleUrl, { cache: "no-cache", credentials: "same-origin" });
+        const response = await fetch(scheduleUrl, {
+          cache: "no-cache",
+          credentials: "same-origin",
+          signal: probeSignal(probeTimeoutMs),
+        });
         if (!response.ok) throw new Error(`schedule HTTP ${response.status}`);
         renderCountdown(mount, deriveCountdown(await response.json(), new Date()));
       } catch (_error) {
@@ -265,5 +288,14 @@
     }
   }
 
-  return { parseIsoDate, dateInTimeZone, formatDate, deriveCountdown, renderCountdown, init };
+  return {
+    parseIsoDate,
+    dateInTimeZone,
+    formatDate,
+    deriveCountdown,
+    renderCountdown,
+    init,
+    DEFAULT_PROBE_TIMEOUT_MS,
+    probeSignal,
+  };
 });

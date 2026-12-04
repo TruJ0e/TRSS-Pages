@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
 <meta name="description" content="TRSS — TruReview Student Studier: Chapter 1 Why Does the Field of Psychology Matter to Me? interactive study guide with scaffolded flashcards and application practice quizzes." />
 <title>Chapter 1: Why Does the Field of Psychology Matter to Me? — TRSS Study Guide</title>
-<link rel="stylesheet" href="reference.css?v=d9ac413c5821" />
+<link rel="stylesheet" href="reference.css?v=phonefix20261204" />
 </head>
 <body>
 <div class="app-viewport">
@@ -49,7 +49,16 @@
             <p class="page-lead">
               Comprehensive study and practice reference covering all 28 Chapter 1 concepts across 4 syllabus sections, paired with 84 practical scenario questions.
             </p>
+            <div class="cram-entry-row">
+              <button type="button" class="cram-open-btn" id="cramOpenBtn" data-cram-open aria-describedby="cramOpenDesc">
+                <span class="cram-open-icon" aria-hidden="true">📄</span>
+                <span>Cram Sheet</span>
+              </button>
+              <span class="cram-open-desc" id="cramOpenDesc">One-page printable summary of this chapter's terms and definitions.</span>
+            </div>
           </div>
+
+          <section id="examCountdown" class="exam-countdown" hidden></section>
 
           <!-- Study Launcher Cards -->
           <div class="launcher-grid">
@@ -65,6 +74,12 @@
               <a href="./?mode=flashcards" class="btn-primary launcher-btn" id="launchFlashcardsBtn">
                 Launch Flashcards (28) →
               </a>
+              <!-- Fullscreen Review: revealed by fullscreen-review.js when a deck exists. -->
+              <button type="button" class="fsr-open-btn" id="fsrOpenBtn" data-fsr-open hidden>
+                <span class="fsr-open-icon" aria-hidden="true">⛶</span>
+                <span class="fsr-open-text">Fullscreen Review</span>
+                <span class="fsr-open-sub">Project one card at a time, term first</span>
+              </button>
             </div>
 
             <div class="launcher-card">
@@ -394,12 +409,12 @@
 <script>
 window.TRSS_CHAPTER = { num: 1, title: "Why Does the Field of Psychology Matter to Me?", prefix: "CH1", course: "general-psychology", courseName: "General Psychology", canonicalUrl: "https://trss.trujoedigital.com/general-psychology/chapter-1/" };
 </script>
-<script src="core-cards.js?v=d9ac413c5821"></script>
-<script src="lesson-cards.js?v=d9ac413c5821"></script>
-<script src="extra-cards.js?v=d9ac413c5821"></script>
-<script src="exam-countdown.js?v=d9ac413c5821"></script>
-<script src="cram-sheet.js?v=d9ac413c5821"></script>
-<script src="fullscreen-review.js?v=d9ac413c5821"></script>
-<script src="study.js?v=d9ac413c5821"></script>
+<script src="core-cards.js?v=phonefix20261204"></script>
+<script src="lesson-cards.js?v=phonefix20261204"></script>
+<script src="extra-cards.js?v=phonefix20261204"></script>
+<script src="exam-countdown.js?v=phonefix20261204"></script>
+<script src="cram-sheet.js?v=phonefix20261204"></script>
+<script src="fullscreen-review.js?v=phonefix20261204"></script>
+<script src="study.js?v=phonefix20261204"></script>
 </body>
 </html>
