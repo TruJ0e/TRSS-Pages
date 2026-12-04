@@ -2027,6 +2027,10 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex="0"]:
     gap: 6px;
   }
 
+  #flashcardsWorkspace .workspace-actions .fsr-open-study {
+    display: inline-flex !important;
+  }
+
   #flashcardsWorkspace .workspace-actions .nav-buttons {
     display: none;
   }

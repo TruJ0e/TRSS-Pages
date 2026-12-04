@@ -49,6 +49,11 @@ test("mobile CSS keeps Cram Sheet and Fullscreen Review reachable at phone width
   );
   assert.match(
     mobile,
+    /#flashcardsWorkspace \.workspace-actions \.fsr-open-study\s*\{\s*display:\s*inline-flex\s*!important/s,
+    "fullscreen opener must stay visible in mobile flashcards actions",
+  );
+  assert.match(
+    mobile,
     /#flashcardsWorkspace \.workspace-actions \.nav-buttons\s*\{\s*display:\s*none\s*;/,
   );
 });
