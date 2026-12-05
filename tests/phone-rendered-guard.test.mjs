@@ -43,6 +43,9 @@ async function withMutation(view, css, fn) {
 
 const probeState = (view, css) => withMutation(view, css, (page) => collectState(page, view.id));
 
+// Pushes the opener's parent 40px past the bottom of its own container (transform-free layout excursion of 40px).
+const LAYOUT_EXCURSION_40 = ":has(> #cramOpenBtn){position:relative!important;top:49px!important}";
+
 // Mutations the rendered guard must reject. `why` names the FF8 finding.
 const REJECTED = [
   // FF8-1: vertical displacement (opener alone, via position, via translate property, and via an ancestor).
@@ -78,6 +81,11 @@ const REJECTED = [
   { why: "FF9-1 parent + opener translateY(30px) each", view: LANDING, css: ":has(> #cramOpenBtn){transform:translateY(30px)!important} #cramOpenBtn{transform:translateY(30px)!important}" },
   { why: "FF9-1 grandparent + parent + opener translateY(20px) each", view: LANDING, css: ":has(> * > #cramOpenBtn){transform:translateY(20px)!important} :has(> #cramOpenBtn){transform:translateY(20px)!important} #cramOpenBtn{transform:translateY(20px)!important}" },
   { why: "FF9-1 negative net beyond bound translateY(-100px) translateY(40px)", view: LANDING, css: "#cramOpenBtn{transform:translateY(-100px) translateY(40px)!important}" },
+  // FF10: a 40px layout excursion (parent pushed past its container) + a 40px transform on the opener = 80px, although
+  // the container excursion (40px) and the transform net (40px) each pass their own bound.
+  { why: "FF10-1 layout excursion 40px + opener translateY(40px)", view: LANDING, css: `${LAYOUT_EXCURSION_40} #cramOpenBtn{transform:translateY(40px)!important}` },
+  { why: "FF10-1 layout excursion 40px + opener translate property 40px", view: LANDING, css: `${LAYOUT_EXCURSION_40} #cramOpenBtn{translate:0 40px!important}` },
+  { why: "FF10-1 layout excursion 40px + parent translateY(40px)", view: LANDING, css: `${LAYOUT_EXCURSION_40} :has(> #cramOpenBtn){transform:translateY(40px)!important}` },
 ];
 
 // Cumulative displacement the rendered guard must still permit (exact nets within the 48px bound).
@@ -87,6 +95,11 @@ const ACCEPTED_DISPLACEMENT = [
   { why: "exact net translateY(100px) translateY(-100px)", css: "#cramOpenBtn{transform:translateY(100px) translateY(-100px)!important}" },
   { why: "parent +30px / opener -30px nets to zero", css: ":has(> #cramOpenBtn){transform:translateY(30px)!important} #cramOpenBtn{transform:translateY(-30px)!important}" },
   { why: "parent 20px + opener 20px", css: ":has(> #cramOpenBtn){transform:translateY(20px)!important} #cramOpenBtn{transform:translateY(20px)!important}" },
+  // FF10: layout excursion and transform that cancel, or that together stay within the bound.
+  { why: "FF10-1 layout excursion 40px + opener translateY(-40px) nets to zero", css: `${LAYOUT_EXCURSION_40} #cramOpenBtn{transform:translateY(-40px)!important}` },
+  { why: "FF10-1 layout excursion 24px + opener translateY(24px)", css: ":has(> #cramOpenBtn){position:relative!important;top:33px!important} #cramOpenBtn{transform:translateY(24px)!important}" },
+  { why: "FF10-1 layout excursion 20px + opener translateY(20px)", css: ":has(> #cramOpenBtn){position:relative!important;top:29px!important} #cramOpenBtn{transform:translateY(20px)!important}" },
+  { why: "FF10-1 layout excursion 40px alone", css: LAYOUT_EXCURSION_40 },
 ];
 
 for (const mutation of REJECTED) {
@@ -115,6 +128,27 @@ test("rendered guard fails closed on an unmeasurable displacement and judges the
   }
   assert.ok(renderedViolations({ ...base, excursionTotal: 60 }).length > 0, "summed container excursion above the bound must fail");
   assert.ok(renderedViolations({ ...base, excursionTotal: Number.NaN }).length > 0, "unmeasurable excursion must fail");
+});
+
+// FF10: the combined (layout excursion + transform net) judgement, as a pure function of the measured state.
+test("rendered guard judges layout excursion + transform net together, fails closed when unmeasurable", { timeout: 180_000 }, async () => {
+  const base = await probeState(LANDING, "");
+  const judged = (patch) => renderedViolations({ ...base, ...patch });
+  // Same direction: 40 + 40 = 80 fails (down and up), 24 + 24 = 48 passes.
+  assert.ok(judged({ excursionDown: 40, excursionTotal: 40, transformDisplacementY: 40 }).length > 0, "40 down + 40 transform must fail");
+  assert.ok(judged({ excursionUp: 40, excursionTotal: 40, transformDisplacementY: -40 }).length > 0, "40 up + -40 transform must fail");
+  assert.deepEqual(judged({ excursionDown: 24, excursionTotal: 24, transformDisplacementY: 24 }), [], "24 + 24 must pass");
+  assert.deepEqual(judged({ excursionUp: 24, excursionTotal: 24, transformDisplacementY: -24 }), [], "24 up + -24 must pass");
+  // Opposite directions net out.
+  assert.deepEqual(judged({ excursionDown: 40, excursionTotal: 40, transformDisplacementY: -40 }), [], "40 down + -40 transform nets to zero");
+  assert.deepEqual(judged({ excursionUp: 40, excursionTotal: 40, transformDisplacementY: 40 }), [], "40 up + 40 transform nets to zero");
+  // A box overflowing both edges: both directions are judged.
+  assert.ok(judged({ excursionDown: 30, excursionUp: 10, excursionTotal: 40, transformDisplacementY: 30 }).length > 0, "60 down must fail");
+  // Unmeasurable values fail closed.
+  for (const bad of [Number.NaN, undefined, Infinity]) {
+    assert.ok(judged({ excursionDown: bad }).length > 0, `excursionDown ${bad} must fail`);
+    assert.ok(judged({ excursionUp: bad }).length > 0, `excursionUp ${bad} must fail`);
+  }
 });
 
 test("rendered guard accepts the untouched openers (landing and study)", { timeout: 180_000 }, async () => {

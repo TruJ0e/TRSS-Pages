@@ -596,7 +596,9 @@ function propertyOps(prop, value) {
   return Object.assign([], { mixing: true });
 }
 
-// Vertical displacement of a composed op list: { px, pct } (>= 0 magnitudes after the bound check) or a failure string.
+// Vertical displacement of a composed op list: { px, pct, inexact } or a failure string. px/pct are SIGNED nets when
+// every linear part is exact; once a trig term (rotate/skew) makes the matrix inexact they are sums of magnitudes
+// (>= 0), so the caller must never let them cancel against anything.
 function composedVertical(ops) {
   const inexact = ops.some((op) => op.type === "linear" && op.inexact);
   const w = (n) => (inexact ? Math.abs(n) : n);
@@ -614,46 +616,106 @@ function composedVertical(ops) {
     // A percentage x offset is relative to the (unknown) width: it reaches the vertical axis only through b.
     if (op.x.pct !== 0 && Math.abs(b) > CHAIN_EPSILON) return "an x percentage offset is rotated into the vertical axis (unprovable)";
   }
-  return { px: Math.abs(px), pct: Math.abs(pct) };
+  return { px, pct, inexact };
 }
 
-function chainBoundProblem(ops) {
+// ff10: layout offsets (top/bottom/inset/inset-block*/margin-top family) move the opener away from its un-displaced
+// layout position just like a transform does, so they join the same combined displacement. Signed, in layout terms:
+// the effective top shift is `top` when it is a length (top wins over bottom), otherwise `-bottom`; margin-top adds.
+// Each of the three slots takes its value from every declaration that can set it (the winner is not provable, so all
+// alternatives are judged, like duplicate transform declarations).
+const LAYOUT_SLOTS = ["top", "bottom", "margin"];
+// Declaration -> [[slot, token], ...]; null when the shape is not understood (fails closed).
+function layoutContributions(prop, value) {
+  if (!OFFSET_PROPS.has(prop) || prop === "translate") return [];
+  // none/initial/unset reset the offset (no displacement), exactly like auto/0.
+  const tokens = isResetKeyword(value) ? ["auto"] : value.split(/\s+/).filter(Boolean);
+  if (prop === "top" || prop === "inset-block-start") return tokens.length === 1 ? [["top", tokens[0]]] : null;
+  if (prop === "bottom" || prop === "inset-block-end") return tokens.length === 1 ? [["bottom", tokens[0]]] : null;
+  if (prop === "margin-top" || prop === "margin-block-start") return tokens.length === 1 ? [["margin", tokens[0]]] : null;
+  if (prop === "margin") return tokens.length >= 1 && tokens.length <= 4 ? [["margin", tokens[0]]] : null;
+  if (prop === "inset") return tokens.length >= 1 && tokens.length <= 4 ? [["top", tokens[0]], ["bottom", tokens.length >= 3 ? tokens[2] : tokens[0]]] : null;
+  if (prop === "inset-block") return tokens.length >= 1 && tokens.length <= 2 ? [["top", tokens[0]], ["bottom", tokens[1] ?? tokens[0]]] : null;
+  return null;
+}
+const zeroLength = () => ({ px: 0, pct: 0 });
+// Slot value token -> { px, pct } (auto = absent = zero shift) or null (calc()/var()/vh/unknown = unbounded).
+function layoutLength(token) {
+  return String(token).trim().toLowerCase() === "auto" ? { auto: true, px: 0, pct: 0 } : chainLength(token);
+}
+function layoutAlternatives(declarations) {
+  const slots = { top: [], bottom: [], margin: [] };
+  for (const { prop, value } of declarations) {
+    const contributions = layoutContributions(prop, value);
+    if (contributions === null) return null;
+    for (const [slot, token] of contributions) slots[slot].push(layoutLength(token));
+  }
+  return slots;
+}
+// Signed layout shift of one alternative pick ({ top, bottom, margin } each { px, pct, auto? } | undefined).
+function layoutShift({ top, bottom, margin }) {
+  const own = top && !top.auto ? top : bottom && !bottom.auto ? { px: -bottom.px, pct: -bottom.pct } : zeroLength();
+  return { px: own.px + (margin?.px ?? 0), pct: own.pct + (margin?.pct ?? 0) };
+}
+
+// The combined bound: signed transform-chain net + signed layout shift must stay within 48px (or 100%). Exact parts
+// cancel; as soon as either side is inexact (rotate/skew chain) magnitudes are added instead.
+function chainBoundProblem(ops, layout = zeroLength()) {
   const hasTranslation = ops.some((op) => op.type === "translate" && (op.x.px !== 0 || op.x.pct !== 0 || op.y.px !== 0 || op.y.pct !== 0));
-  if (ops.mixing) return hasTranslation ? "has a term outside the 2D model (rotateX/Y, rotate3d, perspective, projective matrix3d) next to a translation" : null;
-  const total = composedVertical(ops);
-  if (typeof total === "string") return total;
+  if (ops.mixing && hasTranslation) return "has a term outside the 2D model (rotateX/Y, rotate3d, perspective, projective matrix3d) next to a translation";
+  const chain = ops.mixing ? { px: 0, pct: 0, inexact: true } : composedVertical(ops);
+  if (typeof chain === "string") return chain;
+  const add = (a, b) => (chain.inexact ? Math.abs(a) + Math.abs(b) : a + b);
+  const total = { px: Math.abs(add(chain.px, layout.px)), pct: Math.abs(add(chain.pct, layout.pct)) };
   if (total.pct <= CHAIN_EPSILON && total.px <= MAX_VERTICAL_PX + CHAIN_EPSILON) return null;
   if (total.px <= CHAIN_EPSILON && total.pct <= 100 + CHAIN_EPSILON) return null;
   return total.px > CHAIN_EPSILON && total.pct > CHAIN_EPSILON
     ? `mixes px and % vertical offsets (${total.px}px + ${total.pct}%), unprovable`
-    : `cumulative vertical displacement ${total.px > CHAIN_EPSILON ? `${total.px}px` : `${total.pct}%`} exceeds ${MAX_VERTICAL_PX}px (100% of the opener's height)`;
+    : `combined layout + transform vertical displacement ${total.px > CHAIN_EPSILON ? `${total.px}px` : `${total.pct}%`} exceeds ${MAX_VERTICAL_PX}px (100% of the opener's height)`;
 }
 
-// Declarations that compose in one rule: translate, rotate, scale, then transform (and its -webkit- alias). Several
-// declarations of one property are alternatives (the winner is not provable), so the worst combination is judged.
+// Declarations that compose in one rule: translate, rotate, scale, then transform (and its -webkit- alias), plus the
+// layout offsets (top/bottom/inset/margin-top). Several declarations of one property are alternatives (the winner is
+// not provable), so the worst combination is judged.
 function chainViolations(declarations) {
   const groups = { translate: [], rotate: [], scale: [], transform: [] };
   for (const { prop, value } of declarations) {
     if (prop === "transform" || prop === "-webkit-transform") groups.transform.push(value);
     else if (groups[prop]) groups[prop].push(value);
   }
+  const layoutSlots = layoutAlternatives(declarations);
+  if (layoutSlots === null) return ["layout offset has a shape that cannot be proven bounded, failing closed"];
+  const slotNames = LAYOUT_SLOTS.filter((slot) => layoutSlots[slot].length > 0);
   const names = Object.keys(groups).filter((name) => groups[name].length > 0);
-  if (names.length === 0) return [];
-  const combinations = names.reduce((count, name) => count * groups[name].length, 1);
-  if (combinations > MAX_CHAIN_COMBINATIONS) return [`transform chain has ${combinations} declaration combinations (unprovable)`];
+  if (names.length === 0 && slotNames.length === 0) return [];
+  const combinations = names.reduce((count, name) => count * groups[name].length, 1)
+    * slotNames.reduce((count, slot) => count * layoutSlots[slot].length, 1);
+  if (combinations > MAX_CHAIN_COMBINATIONS) return [`transform/layout chain has ${combinations} declaration combinations (unprovable)`];
   const found = [];
-  const walk = (index, picked) => {
-    if (index === names.length) {
-      const parts = picked.map(({ name, value }) => ({ name, value, ops: propertyOps(name, value) }));
-      const bad = parts.find((part) => part.ops === null);
-      const label = picked.map(({ name, value }) => `${name}:${value}`).join("; ");
-      if (bad) return found.push(`${label} has a vertical component that cannot be proven bounded (vh/calc()/var()/unknown), failing closed`);
-      const ops = parts.flatMap((part) => part.ops);
-      ops.mixing = parts.some((part) => part.ops.mixing === true);
-      const problem = chainBoundProblem(ops);
-      if (problem) found.push(`${label} ${problem}`);
-      return undefined;
+  const judge = (picked, layoutPick) => {
+    const parts = picked.map(({ name, value }) => ({ name, value, ops: propertyOps(name, value) }));
+    const describe = (slot) => {
+      const v = layoutPick[slot];
+      return v === null ? "unbounded" : v.auto ? "auto" : `${v.px}px/${v.pct}%`;
+    };
+    const label = [...picked.map(({ name, value }) => `${name}:${value}`), ...slotNames.map((slot) => `${slot}-offset:${describe(slot)}`)].join("; ");
+    if (parts.some((part) => part.ops === null) || slotNames.some((slot) => layoutPick[slot] === null)) {
+      found.push(`${label} has a vertical component that cannot be proven bounded (vh/calc()/var()/unknown), failing closed`);
+      return;
     }
+    const ops = parts.flatMap((part) => part.ops);
+    ops.mixing = parts.some((part) => part.ops.mixing === true);
+    const problem = chainBoundProblem(ops, layoutShift(layoutPick));
+    if (problem) found.push(`${label} ${problem}`);
+  };
+  const walkLayout = (picked, index, layoutPick) => {
+    if (index === slotNames.length) return judge(picked, layoutPick);
+    const slot = slotNames[index];
+    for (const value of layoutSlots[slot]) walkLayout(picked, index + 1, { ...layoutPick, [slot]: value });
+    return undefined;
+  };
+  const walk = (index, picked) => {
+    if (index === names.length) return walkLayout(picked, 0, {});
     const name = names[index];
     for (const value of groups[name]) walk(index + 1, [...picked, { name, value }]);
     return undefined;
@@ -1077,5 +1139,67 @@ test("FF9-1 static guard sums vertical displacement across the whole transform c
 test("FF9-1 the real mobile CSS still passes the cumulative guard on every opener rule", () => {
   for (const rule of openerRules(mobileBlock(css))) {
     assert.deepEqual(hidingViolations(rule.body), [], `${rule.selectors.join(", ")}: cumulative vertical displacement`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// PR #7 fix-forward 10 (seat3 residual): layout offsets + transform displacement are one combined bound.
+// ---------------------------------------------------------------------------
+
+test("FF10-1 static guard bounds layout offset + transform displacement together (signed net where provable)", () => {
+  const hides = [
+    // 40px layout + 40px transform in the same direction = 80px although each is within 48px.
+    "position:relative; top:40px; transform:translateY(40px)", "position:relative; top:40px; translate:0 40px",
+    "top:40px; transform:translate(0, 40px)", "top:40px; -webkit-transform:translateY(40px)", "top:-40px; transform:translateY(-40px)",
+    "margin-top:40px; transform:translateY(40px)", "margin-block-start:40px; transform:translateY(40px)", "margin:40px 0 0; transform:translateY(40px)",
+    "inset:40px 0 0 0; transform:translateY(40px)", "inset-block-start:40px; transform:translateY(40px)", "inset-block:40px 0; transform:translateY(40px)",
+    "inset:40px 0 0 0; translate:0 40px", "top:30px; translate:0 30px", "margin-top:30px; translate:0 30px; transform:translateY(1px)",
+    // bottom moves an element up (top:auto), so bottom:40px with translateY(-40px) is 80px upward.
+    "bottom:40px; transform:translateY(-40px)", "top:auto; bottom:40px; transform:translateY(-40px)", "position:relative; bottom:-40px; transform:translateY(40px)",
+    // Layout offsets alone also compose with each other.
+    "top:40px; margin-top:40px", "top:30px; margin-top:30px; transform:translateY(1px)", "inset:30px 0 0 0; margin-top:30px",
+    // Layout plus a multi-term chain.
+    "top:24px; transform:translateY(24px) translateY(1px)", "top:40px; transform:translateY(24px) translateY(24px)",
+    "top:40px; transform:matrix(1,0,0,1,0,40)", "top:40px; transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,40,0,1)",
+    "top:30px; scale:1; translate:0 30px", "top:25px; margin-top:25px", "top:48px; transform:translateY(1px)", "margin-top:48px; translate:0 1px",
+    // Inexact (rotate/skew) chains cannot cancel against layout offsets: magnitudes add.
+    "top:24px; transform:rotate(10deg) translateY(30px)", "top:30px; transform:rotate(30deg) translateY(30px) translateY(-30px)",
+    "top:-40px; transform:skewX(10deg) translateY(40px)",
+    // Duplicate layout declarations are alternatives: the worst combination is judged.
+    "top:0; top:40px; transform:translateY(40px)", "top:40px; top:0; transform:translateY(40px)", "margin-top:0; margin-top:40px; translate:0 40px",
+    "top:0; inset:40px 0 0 0; transform:translateY(40px)",
+    // Percent layout offsets add to percent transform offsets (never to px).
+    "top:60%; transform:translateY(60%)", "margin-top:60%; translate:0 60%", "top:50%; transform:translateY(60%)",
+    "top:10px; transform:translateY(10%)", "top:50%; transform:translateY(10px)",
+    // Unbounded / unprovable layout components still fail closed.
+    "top:calc(1px); transform:translateY(1px)", "top:var(--y); transform:translateY(1px)", "top:10vh; transform:translateY(1px)",
+    "margin-top:var(--y); translate:0 1px", "inset:1px 2px 3px 4px 5px; transform:translateY(1px)", "top:40px 40px; transform:translateY(1px)",
+    // Terms outside the 2D model next to a translation stay rejected with a layout offset.
+    "top:40px; transform:translateY(40px) rotateX(10deg)",
+  ];
+  for (const decls of hides) {
+    assert.ok(hidingViolations(decls).length > 0, `guard must fail for { ${decls} }`);
+  }
+  const clean = [
+    // Opposite offsets that provably cancel: the net is within the bound.
+    "position:relative; top:40px; transform:translateY(-40px)", "position:relative; top:-40px; transform:translateY(40px)",
+    "top:40px; translate:0 -40px", "margin-top:40px; transform:translateY(-40px)", "margin-top:-40px; translate:0 40px",
+    "top:48px; transform:translateY(-48px)", "top:48px; margin-top:-48px", "inset:40px 0 0 0; transform:translateY(-40px)",
+    "bottom:40px; transform:translateY(40px)", "bottom:-40px; transform:translateY(-40px)", "top:auto; bottom:48px; transform:translateY(48px)",
+    "top:40px; transform:translateY(-100px) translateY(60px)", "top:40px; transform:translateY(20px) translateY(-60px)",
+    // top wins over bottom, so only top counts when both are lengths.
+    "top:40px; bottom:40px; transform:translateY(-40px)",
+    // Within the bound: 24 + 24 and friends.
+    "position:relative; top:24px; transform:translateY(24px)", "margin-top:24px; transform:translateY(24px)", "top:24px; margin-top:24px",
+    "top:24px; translate:0 24px", "top:12px; margin-top:12px; transform:translateY(12px) translateY(12px)", "inset:24px 0 0 0; transform:translateY(24px)",
+    "top:-24px; transform:translateY(-24px)", "top:2px; transform:translateY(46px)", "top:48px", "top:0; transform:translateY(48px)",
+    "top:10px; transform:rotate(30deg) translateY(10px) translateY(-10px)", "top:8px; transform:translateY(20px) scale(0.98) translateY(20px)",
+    // Percent: signed nets (the classic centering idiom) and sums within 100%.
+    "top:50%; transform:translateY(-50%)", "top:50%; translate:0 -50%", "top:40%; transform:translateY(40%)", "margin-top:50%; translate:0 -50%",
+    // Resets and auto contribute nothing.
+    "top:auto; margin-top:0; transform:translateY(48px)", "top:initial; transform:translateY(48px)", "top:unset; margin-top:unset; translate:0 48px",
+  ];
+  for (const decls of clean) {
+    assert.deepEqual(hidingViolations(decls), [], `guard must pass for { ${decls} }`);
   }
 });

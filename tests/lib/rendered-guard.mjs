@@ -82,6 +82,8 @@ export async function collectState(page, id) {
     const displaced = [];
     const chainExcursions = (onNode) => {
       let total = 0;
+      let down = 0;
+      let up = 0;
       for (let node = el; node.parentElement && node.parentElement !== document.documentElement; node = node.parentElement) {
         const parent = node.parentElement;
         const ps = getComputedStyle(parent);
@@ -90,9 +92,11 @@ export async function collectState(page, id) {
         if (ps.display === "contents" || getComputedStyle(node).display === "contents" || pr.height === 0 || nr.height === 0) continue;
         if (/auto|scroll/.test(ps.overflowY)) continue;
         total += Math.max(0, pr.top - nr.top, nr.bottom - pr.bottom);
+        down += Math.max(0, nr.bottom - pr.bottom);
+        up += Math.max(0, pr.top - nr.top);
         if (onNode) onNode(node, parent, nr, pr);
       }
-      return total;
+      return { total, down, up };
     };
     chainExcursions((node, parent, nr, pr) => {
       if (nr.top < pr.top - tolerance || nr.bottom > pr.bottom + tolerance) {
@@ -130,7 +134,9 @@ export async function collectState(page, id) {
     const withoutTransforms = centreY();
     // Container excursions are summed on the transform-free layout: transform displacement is already judged as an exact net
     // above, and a parent moved +30px with an opener moved -30px must not count as 60px of excursion.
-    const excursionTotal = chainExcursions();
+    // ff10: the same excursions are kept signed (down = past a parent's bottom edge, up = past its top edge) so they can
+    // be combined with the signed transform net: cancelling layout and transform offsets net out, same-sign ones add.
+    const { total: excursionTotal, down: excursionDown, up: excursionUp } = chainExcursions();
     nodes.forEach((node, i) => put(node, savedTransforms[i]));
     centreY(); // flush layout while transitions are still off, then give the page its own transition back
     nodes.forEach((node, i) => put(node, savedTransitions[i]));
@@ -168,6 +174,8 @@ export async function collectState(page, id) {
       singularTransforms,
       displaced,
       excursionTotal,
+      excursionDown,
+      excursionUp,
       transformDisplacementY,
       reachable,
       ...layout,
@@ -196,6 +204,15 @@ export function renderedViolations(state) {
   }
   if (!(Math.abs(state.transformDisplacementY) <= CONTAINER_TOLERANCE_PX + DISPLACEMENT_EPSILON_PX)) {
     found.push(`cumulative transform displacement ${state.transformDisplacementY}px exceeds ${CONTAINER_TOLERANCE_PX}px (net of the whole transform chain, unmeasurable fails closed)`);
+  }
+  // ff10: combined layout + transform displacement. The layout excursion (transform-free layout, past a parent's bottom
+  // edge = +, past its top edge = -) and the signed transform net must together stay within the bound, so 40px of layout
+  // excursion + 40px of transform in the same direction (80px) fails while +40 layout with -40 transform nets out. Both
+  // directions of excursion are judged (a box can overflow both edges), and unmeasurable values fail closed.
+  const combinedDown = state.excursionDown + state.transformDisplacementY;
+  const combinedUp = -state.excursionUp + state.transformDisplacementY;
+  if (!(Math.abs(combinedDown) <= CONTAINER_TOLERANCE_PX + DISPLACEMENT_EPSILON_PX && Math.abs(combinedUp) <= CONTAINER_TOLERANCE_PX + DISPLACEMENT_EPSILON_PX)) {
+    found.push(`combined layout excursion + transform displacement (${combinedDown}px down / ${combinedUp}px up) exceeds ${CONTAINER_TOLERANCE_PX}px (unmeasurable fails closed)`);
   }
   // content-visibility:auto is permitted when the opener is reachable (hit-test after scrolling) and not skipped;
   // activation itself is asserted by the rendered viewport test's real click.
