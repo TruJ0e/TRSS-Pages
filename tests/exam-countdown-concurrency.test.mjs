@@ -232,6 +232,75 @@ test("D1: superseding a probe aborts its signal and clears its deadline timer", 
 
 // --- D2: stop() during a pending fetch -------------------------------------
 
+test("D1: an abort listener that re-enters refresh() during supersede must not leak the nested probe", { timeout: 5_000 }, async () => {
+  const signals = [];
+  let outstanding = 0;
+  let controller;
+  let reenter = true;
+  const fetchImpl = (_url, options = {}) => {
+    const { signal } = options;
+    signals.push(signal);
+    outstanding += 1;
+    const index = signals.length;
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => {
+        outstanding -= 1;
+        reject(abortError());
+        // Only the first fetch's abort re-enters refresh(), synchronously.
+        if (index === 1 && reenter) {
+          reenter = false;
+          controller.refresh();
+        }
+      }, { once: true });
+    });
+  };
+  await withEnv(fetchImpl, async ({ browser, timers, unhandled }) => {
+    controller = countdown.init();
+    assert.equal(signals.length, 1, "init starts 1 fetch");
+    assert.equal(timers.activeTimeouts(), 1, "init holds 1 deadline timer");
+
+    controller.refresh(); // cancels probe 1 -> abort listener -> nested refresh()
+    await flush();
+    controller.stop();
+    await flush();
+
+    assert.ok(signals.length >= 2, "nested refresh must have started a fetch");
+    assert.equal(outstanding, 0, "no fetch left outstanding after stop()");
+    assert.equal(timers.activeTimeouts(), 0, "no deadline timer left after stop()");
+    assert.equal(browser.activeListeners(), 0, "no lifecycle listeners left after stop()");
+    assert.equal(browser.activeIntervals(), 0, "no interval left after stop()");
+    signals.forEach((signal, i) => {
+      assert.equal(signal.aborted, true, `signal ${i + 1} of ${signals.length} must be aborted`);
+    });
+    assert.deepEqual(unhandled, []);
+  });
+});
+
+test("D1: an abort listener that calls stop() during supersede leaves no fetch or timer", { timeout: 5_000 }, async () => {
+  const signals = [];
+  let controller;
+  const fetchImpl = (_url, options = {}) => {
+    signals.push(options.signal);
+    const first = signals.length === 1;
+    return new Promise((_resolve, reject) => {
+      options.signal.addEventListener("abort", () => {
+        reject(abortError());
+        if (first) controller.stop();
+      }, { once: true });
+    });
+  };
+  await withEnv(fetchImpl, async ({ browser, timers, unhandled }) => {
+    controller = countdown.init();
+    await controller.refresh(); // abort listener stops the controller mid-supersede
+    await flush();
+    assert.equal(signals.length, 1, "refresh after a re-entrant stop() must not start another fetch");
+    assert.equal(timers.activeTimeouts(), 0);
+    assert.equal(browser.activeListeners(), 0);
+    assert.equal(browser.activeIntervals(), 0);
+    assert.deepEqual(unhandled, []);
+  });
+});
+
 test("D2: a fetch that succeeds after stop() must not render", { timeout: 5_000 }, async () => {
   const { fetchImpl, calls } = deferredFetch();
   await withEnv(fetchImpl, async ({ mount, timers, unhandled }) => {

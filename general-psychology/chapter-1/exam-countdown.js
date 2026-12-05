@@ -309,10 +309,16 @@
     let generation = 0;
     let activeProbe = null;
 
+    // cancel() dispatches abort synchronously, so an abort listener may
+    // re-enter refresh() and install a new active probe mid-cancel. Keep
+    // cancelling until the active reference is stable (null) so no superseded
+    // probe is ever overwritten without being cancelled.
     function cancelActiveProbe() {
-      const probe = activeProbe;
-      activeProbe = null;
-      if (probe) probe.cancel();
+      while (activeProbe) {
+        const probe = activeProbe;
+        activeProbe = null;
+        probe.cancel();
+      }
     }
 
     // Latest-wins: starting a probe cancels the previous one, and only the
@@ -321,6 +327,8 @@
     async function refresh() {
       if (stopped) return;
       cancelActiveProbe();
+      // A re-entrant abort listener may have stopped the controller.
+      if (stopped) return;
       generation += 1;
       const id = generation;
       const probe = startProbe(async (signal) => {
