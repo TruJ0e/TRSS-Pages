@@ -28,7 +28,15 @@ class FakeElement {
 function fakeBrowser(mount) {
   const documentListeners = new Map();
   const windowListeners = new Map();
+  // Observable interval bookkeeping (init() polling must be exactly one per mount).
+  const activeIntervals = new Map();
+  let intervalsStarted = 0;
+  let nextIntervalId = 1;
   return {
+    intervals: {
+      active: activeIntervals,
+      get started() { return intervalsStarted; },
+    },
     document: {
       hidden: false,
       getElementById: (id) => (id === "examCountdown" ? mount : null),
@@ -39,8 +47,14 @@ function fakeBrowser(mount) {
     window: {
       addEventListener: (name, handler) => windowListeners.set(name, handler),
       removeEventListener: (name) => windowListeners.delete(name),
-      setInterval: () => 42,
-      clearInterval: () => {},
+      setInterval: (_handler, ms) => {
+        intervalsStarted += 1;
+        const id = nextIntervalId;
+        nextIntervalId += 1;
+        activeIntervals.set(id, ms);
+        return id;
+      },
+      clearInterval: (id) => { activeIntervals.delete(id); },
     },
   };
 }
@@ -150,7 +164,7 @@ async function withBrowser(fetchImpl, body, { noAbort = false, noAbortSignalTime
   try {
     // A defective (hanging) probe must fail this test AND still restore globals.
     await Promise.race([
-      body({ mount, unhandled }),
+      body({ mount, unhandled, browser }),
       new Promise((_resolve, reject) => {
         watchdog = realSetTimeout(() => reject(new Error("probe hung: no deadline enforced")), 2_500);
       }),
@@ -339,15 +353,61 @@ test("fake timers: probeSignal fallback (no AbortSignal.timeout) aborts at the b
   }
 });
 
+// Observes the REAL clear: wraps setTimeout/clearTimeout and tracks which
+// deadline timers (matching `delay`) are still pending. The old test only
+// ticked past the deadline, which is invisible when the stray timer's late
+// reject() hits an already-settled promise (false negative for D4).
+function trackTimers(delay) {
+  const originalSet = globalThis.setTimeout;
+  const originalClear = globalThis.clearTimeout;
+  const active = new Set();
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms !== delay) return originalSet(fn, ms, ...args);
+    const handle = originalSet((...fired) => {
+      active.delete(handle);
+      return fn(...fired);
+    }, ms, ...args);
+    active.add(handle);
+    return handle;
+  };
+  globalThis.clearTimeout = (handle) => {
+    active.delete(handle);
+    return originalClear(handle);
+  };
+  return {
+    get pending() { return active.size; },
+    restore() {
+      for (const handle of active) originalClear(handle);
+      active.clear();
+      globalThis.setTimeout = originalSet;
+      globalThis.clearTimeout = originalClear;
+    },
+  };
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+const jsonResponse = (value) => ({ ok: true, json: async () => value });
+const scheduleLabeled = (label) => ({ ...validSchedule(), exams: [{ ...validSchedule().exams[0], label }] });
+
 test("successful probe clears its deadline timer (no leaked timeout)", async () => {
   mock.timers.enable({ apis: ["setTimeout"] });
+  const timers = trackTimers(countdown.DEFAULT_PROBE_TIMEOUT_MS);
   try {
     await withBrowser(
       async () => ({ ok: true, json: async () => validSchedule() }),
       async ({ mount }) => {
         const controller = countdown.init();
+        assert.equal(timers.pending, 1, "an in-flight probe holds exactly one deadline timer");
         await controller.refresh();
         assert.equal(mount.hidden, false);
+        // D4: the success path must actually clear its deadline timer.
+        assert.equal(timers.pending, 0, "success path leaked its deadline timer (clearTimeout not called)");
         // Ticking past the deadline must not hide the rendered countdown.
         mock.timers.tick(countdown.DEFAULT_PROBE_TIMEOUT_MS * 2);
         await flush();
@@ -356,6 +416,173 @@ test("successful probe clears its deadline timer (no leaked timeout)", async () 
       },
     );
   } finally {
+    timers.restore();
     mock.timers.reset();
   }
+});
+
+test("failed probe clears its deadline timer too (rejection path, no leaked timeout)", async () => {
+  const timers = trackTimers(7_777);
+  try {
+    await withBrowser(
+      async () => ({ ok: false, status: 503, json: async () => ({}) }),
+      async ({ mount }) => {
+        const controller = countdown.init({ probeTimeoutMs: 7_777 });
+        await controller.refresh();
+        assert.equal(mount.hidden, true);
+        assert.equal(timers.pending, 0, "rejection path leaked its deadline timer");
+        controller.stop();
+      },
+    );
+  } finally {
+    timers.restore();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Round 2 (seat3 D1-D3): concurrency, stop() and init() idempotence.
+// ---------------------------------------------------------------------------
+
+test("D1: overlapping refresh() calls do not accumulate probe deadline timers", { timeout: 3_000 }, async () => {
+  const timers = trackTimers(7_777);
+  const gate = deferred();
+  try {
+    await withBrowser(
+      () => gate.promise,
+      async ({ mount }) => {
+        const controller = countdown.init({ probeTimeoutMs: 7_777 });
+        assert.equal(timers.pending, 1);
+        const second = controller.refresh();
+        const third = controller.refresh();
+        await flush();
+        assert.equal(timers.pending, 1, "overlapping refreshes must not each add a deadline timer");
+        gate.resolve(jsonResponse(validSchedule()));
+        await Promise.all([second, third]);
+        await flush();
+        assert.equal(timers.pending, 0, "no timer may outlive the settled probe");
+        assert.equal(mount.hidden, false);
+        controller.stop();
+      },
+    );
+  } finally {
+    timers.restore();
+  }
+});
+
+test("D1: a stale settlement never overwrites a newer render", { timeout: 3_000 }, async () => {
+  const stale = deferred();
+  let calls = 0;
+  await withBrowser(
+    () => {
+      calls += 1;
+      if (calls === 1) return stale.promise; // refresh A: pending
+      return Promise.resolve(jsonResponse(scheduleLabeled("Fresh B"))); // refresh B: succeeds
+    },
+    async ({ mount }) => {
+      const rendered = [];
+      const originalSetAttribute = mount.setAttribute.bind(mount);
+      mount.setAttribute = (name, value) => {
+        if (name === "aria-label") rendered.push(value);
+        originalSetAttribute(name, value);
+      };
+      const controller = countdown.init({ probeTimeoutMs: 2_000 });
+      const second = controller.refresh(); // B (coalesces into A, or supersedes it)
+      await flush();
+      stale.resolve(jsonResponse(scheduleLabeled("Stale A"))); // A settles last
+      await second;
+      await flush();
+      const lastFresh = rendered.findLastIndex((label) => /Fresh B/.test(label));
+      const staleAfterFresh = rendered.some((label, i) => /Stale A/.test(label) && i > lastFresh && lastFresh !== -1);
+      assert.equal(staleAfterFresh, false, `stale render overwrote newer one: ${JSON.stringify(rendered)}`);
+      if (lastFresh !== -1) assert.match(mount.attributes["aria-label"], /Fresh B/);
+      controller.stop();
+    },
+  );
+});
+
+test("D2: stop() invalidates an active refresh (late success must not render)", { timeout: 3_000 }, async () => {
+  const gate = deferred();
+  await withBrowser(
+    () => gate.promise,
+    async ({ mount }) => {
+      const controller = countdown.init({ probeTimeoutMs: 2_000 });
+      await flush();
+      controller.stop();
+      gate.resolve(jsonResponse(validSchedule()));
+      await flush();
+      assert.equal(mount.hidden, true, "countdown rendered after stop()");
+      assert.deepEqual(mount.children, []);
+      assert.equal("signature" in mount.dataset, false);
+    },
+  );
+});
+
+test("D2: stop() invalidates an active refresh (late failure must not touch the mount)", { timeout: 3_000 }, async () => {
+  const gate = deferred();
+  await withBrowser(
+    () => gate.promise,
+    async ({ mount }) => {
+      const controller = countdown.init({ probeTimeoutMs: 2_000 });
+      await flush();
+      mount.hidden = false; // sentinel: a post-stop fail-closed render would hide it
+      controller.stop();
+      gate.reject(new Error("late failure"));
+      await flush();
+      assert.equal(mount.hidden, false, "stopped controller rendered (fail-closed) after stop()");
+    },
+  );
+});
+
+test("D2 guard: stop() is idempotent and leaves no interval; refresh() after stop() is a no-op", { timeout: 3_000 }, async () => {
+  let fetches = 0;
+  await withBrowser(
+    async () => { fetches += 1; return jsonResponse(validSchedule()); },
+    async ({ browser }) => {
+      const controller = countdown.init({ probeTimeoutMs: 2_000 });
+      await flush();
+      assert.equal(browser.intervals.active.size, 1);
+      controller.stop();
+      assert.doesNotThrow(() => controller.stop());
+      assert.equal(browser.intervals.active.size, 0);
+      const before = fetches;
+      await controller.refresh();
+      assert.equal(fetches, before, "refresh() after stop() must not probe");
+    },
+  );
+});
+
+test("D3: init() twice for the same mount keeps one interval and one initial probe", { timeout: 3_000 }, async () => {
+  let fetches = 0;
+  await withBrowser(
+    async () => { fetches += 1; return jsonResponse(validSchedule()); },
+    async ({ browser }) => {
+      const first = countdown.init({ probeTimeoutMs: 2_000 });
+      const second = countdown.init({ probeTimeoutMs: 2_000 });
+      await flush();
+      assert.equal(browser.intervals.active.size, 1, "exactly one live interval per mount");
+      assert.equal(fetches, 1, "exactly one initial probe per mount");
+      assert.ok(second, "second init() still yields a usable controller");
+      second.stop();
+      first.stop();
+      assert.equal(browser.intervals.active.size, 0, "stopping cleans up every interval");
+    },
+  );
+});
+
+test("D3 guard: init() after stop() starts a fresh live controller", { timeout: 3_000 }, async () => {
+  let fetches = 0;
+  await withBrowser(
+    async () => { fetches += 1; return jsonResponse(validSchedule()); },
+    async ({ browser }) => {
+      const first = countdown.init({ probeTimeoutMs: 2_000 });
+      await flush();
+      first.stop();
+      const second = countdown.init({ probeTimeoutMs: 2_000 });
+      await flush();
+      assert.equal(browser.intervals.active.size, 1);
+      assert.equal(fetches, 2);
+      second.stop();
+      assert.equal(browser.intervals.active.size, 0);
+    },
+  );
 });
