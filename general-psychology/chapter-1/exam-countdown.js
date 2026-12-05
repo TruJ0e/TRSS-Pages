@@ -221,40 +221,191 @@
     mount.replaceChildren(eyebrow, body, note);
   }
 
+  // Schedule probe must fail closed on a hung network instead of leaving the
+  // countdown pending forever (phones on flaky radios were the trigger).
+  const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
+
+  function probeSignal(timeoutMs) {
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      return AbortSignal.timeout(timeoutMs);
+    }
+    if (typeof AbortController !== "function") return undefined;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    if (typeof timer === "object" && typeof timer.unref === "function") timer.unref();
+    controller.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+    return controller.signal;
+  }
+
+  // One deadline for the whole probe (headers AND body). The abort signal
+  // cancels the network where supported; the timer race is the guarantee when
+  // a slow-drip body or a runtime without AbortSignal/AbortController would
+  // otherwise leave the probe pending.
+  //
+  // startProbe owns the single deadline timer and the AbortController, and
+  // exposes cancel() so a superseded or stopped probe releases its timer and
+  // network immediately instead of living until the deadline.
+  function startProbe(task, timeoutMs) {
+    let settled = false;
+    let timer;
+    let rejectProbe;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const abort = () => {
+      try { if (controller) controller.abort(); } catch (_error) { /* best effort */ }
+    };
+    const promise = new Promise((resolve, reject) => {
+      const settle = (fn, value) => {
+        if (settled) return false;
+        settled = true;
+        clearTimeout(timer);
+        fn(value);
+        return true;
+      };
+      rejectProbe = (error) => settle(reject, error);
+      timer = setTimeout(() => {
+        if (settle(reject, new Error("schedule probe timed out"))) abort();
+      }, timeoutMs);
+      let pending;
+      try {
+        pending = Promise.resolve(task(controller ? controller.signal : undefined));
+      } catch (error) {
+        settle(reject, error);
+        return;
+      }
+      pending.then(
+        (value) => { settle(resolve, value); },
+        (error) => { settle(reject, error); },
+      );
+    });
+    return {
+      promise,
+      cancel() {
+        if (!rejectProbe(new Error("schedule probe cancelled"))) return;
+        abort();
+      },
+    };
+  }
+
+  function boundedProbe(task, timeoutMs) {
+    return startProbe(task, timeoutMs).promise;
+  }
+
+  // One live controller per mount: a second init() (for example the automatic
+  // DOMContentLoaded init plus a manual one) returns the running controller
+  // instead of stacking another fetch, interval and listener set.
+  const liveControllers = typeof WeakMap === "function" ? new WeakMap() : null;
+
   function init(options = {}) {
     if (typeof document === "undefined" || typeof fetch !== "function") return null;
     const mount = document.getElementById(options.mountId || "examCountdown");
     if (!mount) return null;
+    const existing = liveControllers && liveControllers.get(mount);
+    if (existing) return existing;
     const scheduleUrl = options.scheduleUrl || "exam-schedule.json";
+    const probeTimeoutMs = Number.isFinite(options.probeTimeoutMs)
+      ? options.probeTimeoutMs
+      : DEFAULT_PROBE_TIMEOUT_MS;
     let stopped = false;
+    let generation = 0;
+    let activeProbe = null;
 
-    async function refresh() {
-      if (stopped) return;
-      try {
-        const response = await fetch(scheduleUrl, { cache: "no-cache", credentials: "same-origin" });
+    // cancel() dispatches abort synchronously, so an abort listener may
+    // re-enter refresh() and install a new active probe mid-cancel. Keep
+    // cancelling until the active reference is stable (null) so no superseded
+    // probe is ever overwritten without being cancelled.
+    function cancelActiveProbe() {
+      while (activeProbe) {
+        const probe = activeProbe;
+        activeProbe = null;
+        probe.cancel();
+      }
+    }
+
+    // Coalescing: while a probe is in flight, refresh() returns that probe's
+    // promise instead of starting (or restarting) another one, so overlapping
+    // triggers (init, focus, visibility, interval) share exactly one fetch and
+    // one deadline timer. The in-flight promise is published *before* the
+    // probe's fetch runs, so a synchronous re-entrant refresh() from inside
+    // fetch() coalesces too. Only the probe that still holds the current
+    // generation (and a running controller) may touch the mount; stop()
+    // bumps the generation so a late settlement is ignored.
+    let inFlight = null;
+
+    function refresh() {
+      if (stopped) return Promise.resolve();
+      if (inFlight) return inFlight;
+      generation += 1;
+      const id = generation;
+      let release;
+      const flight = new Promise((resolve) => { release = resolve; });
+      inFlight = flight;
+      runProbe(id).catch(() => {}).then(() => {
+        if (inFlight === flight) inFlight = null;
+        release();
+      });
+      return flight;
+    }
+
+    async function runProbe(id) {
+      const isCurrent = () => !stopped && id === generation;
+      const probe = startProbe(async (signal) => {
+        const response = await fetch(scheduleUrl, {
+          cache: "no-cache",
+          credentials: "same-origin",
+          signal,
+        });
         if (!response.ok) throw new Error(`schedule HTTP ${response.status}`);
-        renderCountdown(mount, deriveCountdown(await response.json(), new Date()));
+        return response.json();
+      }, probeTimeoutMs);
+      // fetch() runs synchronously inside startProbe, so it (or anything it
+      // triggers) may have called stop() before this probe was ever published.
+      // If so this probe is already invalidated: cancel it instead of
+      // publishing it as the active probe (which would orphan its fetch and
+      // deadline timer).
+      if (!isCurrent()) {
+        probe.promise.catch(() => {});
+        probe.cancel();
+        return;
+      }
+      activeProbe = probe;
+      try {
+        const config = await probe.promise;
+        if (!isCurrent()) return;
+        renderCountdown(mount, deriveCountdown(config, new Date()));
       } catch (_error) {
+        if (!isCurrent()) return;
         renderCountdown(mount, null);
+      } finally {
+        if (activeProbe === probe) activeProbe = null;
       }
     }
 
     function onVisibility() {
       if (!document.hidden) refresh();
     }
+    function onFocus() {
+      refresh();
+    }
     document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("focus", refresh);
+    window.addEventListener("focus", onFocus);
     const timer = window.setInterval(refresh, 60000);
-    refresh();
-    return {
+    const controller = {
       refresh,
       stop() {
+        if (stopped) return;
         stopped = true;
+        generation += 1;
+        inFlight = null;
+        cancelActiveProbe();
         document.removeEventListener("visibilitychange", onVisibility);
-        window.removeEventListener("focus", refresh);
+        window.removeEventListener("focus", onFocus);
         window.clearInterval(timer);
+        if (liveControllers && liveControllers.get(mount) === controller) liveControllers.delete(mount);
       },
     };
+    if (liveControllers) liveControllers.set(mount, controller);
+    refresh();
+    return controller;
   }
 
   if (typeof document !== "undefined") {
@@ -265,5 +416,15 @@
     }
   }
 
-  return { parseIsoDate, dateInTimeZone, formatDate, deriveCountdown, renderCountdown, init };
+  return {
+    parseIsoDate,
+    dateInTimeZone,
+    formatDate,
+    deriveCountdown,
+    renderCountdown,
+    init,
+    DEFAULT_PROBE_TIMEOUT_MS,
+    probeSignal,
+    boundedProbe,
+  };
 });
