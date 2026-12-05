@@ -62,23 +62,35 @@ test("mobile CSS keeps Cram Sheet and Fullscreen Review reachable at phone width
 // PR #6 seat3 hardening: structural guards that string-presence checks miss.
 // ---------------------------------------------------------------------------
 
+// CSS identifiers may be written with escapes (sc\61le == scale, \74ransform == transform, .fsr-open-st\75dy).
+// Every selector, property, function and keyword is decoded BEFORE any matching. `\` + 1-6 hex digits
+// (+ one optional whitespace) is a code point; `\` + any other character is that character.
+function decodeCssEscapes(text) {
+  return String(text).replace(/\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\r\f])?|([^\n\r\f0-9a-fA-F]))/g, (_m, hex, ch) => {
+    if (hex === undefined) return ch;
+    const cp = parseInt(hex, 16);
+    return cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? "\ufffd" : String.fromCodePoint(cp);
+  });
+}
+
 // Minimal CSS rule reader for the (flat) mobile block: [{ selectors, body, decls }].
+// selectors, body and decls are all escape-decoded; body is the decoded declaration text.
 function parseRules(block) {
   const rules = [];
   const re = /([^{}]+)\{([^{}]*)\}/g;
   let match;
   while ((match = re.exec(block))) {
-    const selectorText = match[1].replace(/\/\*[\s\S]*?\*\//g, "").trim();
+    const selectorText = decodeCssEscapes(match[1].replace(/\/\*[\s\S]*?\*\//g, "")).trim();
     if (!selectorText || selectorText.startsWith("@")) continue;
     const decls = {};
     for (const part of match[2].replace(/\/\*[\s\S]*?\*\//g, "").split(";")) {
       const idx = part.indexOf(":");
       if (idx < 0) continue;
-      decls[part.slice(0, idx).trim().toLowerCase()] = part.slice(idx + 1).replace(/!important/i, "").trim().toLowerCase();
+      decls[decodeCssEscapes(part.slice(0, idx)).trim().toLowerCase()] = decodeCssEscapes(part.slice(idx + 1)).replace(/!\s*important/i, "").trim().toLowerCase();
     }
     rules.push({
-      selectors: selectorText.split(",").map((s) => s.trim()).filter(Boolean),
-      body: match[2],
+      selectors: splitTopLevelCommas(selectorText).filter(Boolean),
+      body: decodeCssEscapes(match[2]),
       decls,
     });
   }
@@ -89,9 +101,42 @@ const OPENER_SELECTOR = /\.fsr-open-study|\.cram-open-study|\.fsr-open-btn|\.cra
 // Shuffle/Reset (display:none) and the swipe-replaced Prev/Next bar are intentionally hidden on phones.
 const INTENTIONALLY_HIDDEN = /#shuffleBtn|#resetBtn|\.nav-buttons/;
 
+// The subject of a complex selector is its last compound (what the rule actually styles):
+// ".workspace-actions:has(.nav-buttons)" -> ".workspace-actions:has(.nav-buttons)",
+// "#flashcardsWorkspace .workspace-actions .nav-buttons" -> ".nav-buttons".
+function subjectCompound(selector) {
+  let depth = 0;
+  let current = "";
+  let last = "";
+  for (const ch of selector) {
+    if (ch === "(" || ch === "[") depth += 1;
+    else if (ch === ")" || ch === "]") depth -= 1;
+    if (depth === 0 && /[\s>+~]/.test(ch)) {
+      if (current) last = current;
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  return current || last;
+}
+
+// A selector is exempt only when its SUBJECT is an intentionally hidden control itself. A rule whose
+// subject is an ancestor/opener (".workspace-actions:has(.nav-buttons)", ".workspace-actions:not(.nav-buttons)",
+// ".workspace-actions.nav-buttons", ":is(.nav-buttons, .workspace-actions)") can hide the opener and stays in scope.
+function targetsOnlyHiddenControl(selector) {
+  const subject = subjectCompound(selector);
+  let topLevel = subject; // hidden-control token must sit outside :has()/:is()/:not()
+  for (let prev = ""; prev !== topLevel; ) {
+    prev = topLevel;
+    topLevel = topLevel.replace(/\([^()]*\)/g, "");
+  }
+  return INTENTIONALLY_HIDDEN.test(topLevel) && !OPENER_SELECTOR.test(subject);
+}
+
 function openerRules(block) {
   return parseRules(block)
-    .map((rule) => ({ ...rule, selectors: rule.selectors.filter((s) => OPENER_SELECTOR.test(s) && !INTENTIONALLY_HIDDEN.test(s)) }))
+    .map((rule) => ({ ...rule, selectors: rule.selectors.filter((s) => OPENER_SELECTOR.test(s) && !targetsOnlyHiddenControl(s)) }))
     .filter((rule) => rule.selectors.length > 0);
 }
 
@@ -115,8 +160,8 @@ function declarationList(body) {
       const idx = part.indexOf(":");
       if (idx < 0) return null;
       return {
-        prop: part.slice(0, idx).trim().toLowerCase(),
-        value: part.slice(idx + 1).replace(/!\s*important\s*$/i, "").trim().toLowerCase(),
+        prop: decodeCssEscapes(part.slice(0, idx)).trim().toLowerCase(),
+        value: decodeCssEscapes(part.slice(idx + 1)).replace(/!\s*important\s*$/i, "").trim().toLowerCase(),
       };
     })
     .filter((decl) => decl && decl.prop);
@@ -213,42 +258,220 @@ function readTerms(value) {
   return terms;
 }
 
-// A scale axis is acceptable only when it is a plain, provably non-zero number (or percentage).
-// Zero, calc(), var(), keywords, units and anything unparseable all fail closed.
-function provablyNonzeroScale(token) {
+// --- ff7 (seat3 D1/D5): transform reachability ----------------------------------------------------
+// Every transform/scale/translate/rotate value is reduced to a 2D affine matrix {a,b,c,d,e,f} (x' = ax + cy + e,
+// y' = bx + dy + f). The opener must stay provably reachable: the linear part may not collapse (determinant /
+// smallest singular value), and the net displacement must stay bounded. Anything unprovable fails closed.
+const MIN_EFFECTIVE_SCALE = 0.5; // smallest singular value of the linear part (opener never shrinks below half size)
+const MAX_TRANSLATE_PX = 64; // largest net displacement of the opener
+const IDENTITY = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+
+// m * n (n is applied first).
+const multiplyAffine = (m, n) => ({
+  a: m.a * n.a + m.c * n.b,
+  b: m.b * n.a + m.d * n.b,
+  c: m.a * n.c + m.c * n.d,
+  d: m.b * n.c + m.d * n.d,
+  e: m.a * n.e + m.c * n.f + m.e,
+  f: m.b * n.e + m.d * n.f + m.f,
+});
+
+const plainNumber = (token) => {
   const parsed = token === undefined ? null : parseNumeric(token);
-  return parsed !== null && parsed.n !== 0 && (parsed.unit === "" || parsed.unit === "%");
+  return parsed !== null && parsed.unit === "" && Number.isFinite(parsed.n) ? parsed.n : null;
+};
+// <number> | <percentage> -> factor; units, calc(), var() -> null.
+const scaleFactor = (token) => {
+  const parsed = token === undefined ? null : parseNumeric(token);
+  if (parsed === null || !Number.isFinite(parsed.n)) return null;
+  return parsed.unit === "" ? parsed.n : parsed.unit === "%" ? parsed.n / 100 : null;
+};
+// <length> -> px (0, px, rem/em at 16px); %, vw, calc(), var(), exponents -> null.
+const lengthPx = (token) => {
+  const parsed = token === undefined ? null : parseNumeric(token);
+  if (parsed === null || !Number.isFinite(parsed.n)) return null;
+  if (parsed.unit === "") return parsed.n === 0 ? 0 : null;
+  if (parsed.unit === "px") return parsed.n;
+  return parsed.unit === "rem" || parsed.unit === "em" ? parsed.n * 16 : null;
+};
+const ANGLE_TO_RAD = { deg: Math.PI / 180, grad: Math.PI / 200, rad: 1, turn: 2 * Math.PI };
+const angleRad = (token) => {
+  const parsed = token === undefined ? null : parseNumeric(token);
+  if (parsed === null || !Number.isFinite(parsed.n)) return null;
+  if (parsed.unit === "") return parsed.n === 0 ? 0 : null;
+  return ANGLE_TO_RAD[parsed.unit] !== undefined ? parsed.n * ANGLE_TO_RAD[parsed.unit] : null;
+};
+
+// One transform function -> affine matrix, or null when it is not provably reachable/computable.
+function transformTermAffine(name, args) {
+  const make = (a = 1, b = 0, c = 0, d = 1, e = 0, f = 0) => ({ a, b, c, d, e, f });
+  const all = (values) => values.every((v) => v !== null);
+  if (name === "scale" || name === "scale3d") {
+    const want = name === "scale" ? [1, 2] : [3];
+    if (!want.includes(args.length)) return null;
+    const x = scaleFactor(args[0]);
+    const y = args.length === 1 ? x : scaleFactor(args[1]);
+    const z = name === "scale3d" ? scaleFactor(args[2]) : 0;
+    return all([x, y, z]) ? make(x, 0, 0, y) : null;
+  }
+  if (name === "scalex") return args.length === 1 && scaleFactor(args[0]) !== null ? make(scaleFactor(args[0])) : null;
+  if (name === "scaley") return args.length === 1 && scaleFactor(args[0]) !== null ? make(1, 0, 0, scaleFactor(args[0])) : null;
+  if (name === "scalez") return args.length === 1 && scaleFactor(args[0]) !== null ? make() : null;
+  if (name === "translate" || name === "translate3d") {
+    const want = name === "translate" ? [1, 2] : [3];
+    if (!want.includes(args.length)) return null;
+    const x = lengthPx(args[0]);
+    const y = args.length === 1 ? 0 : lengthPx(args[1]);
+    const z = name === "translate3d" ? lengthPx(args[2]) : 0;
+    return all([x, y, z]) ? make(1, 0, 0, 1, x, y) : null;
+  }
+  if (name === "translatex") return args.length === 1 && lengthPx(args[0]) !== null ? make(1, 0, 0, 1, lengthPx(args[0]), 0) : null;
+  if (name === "translatey") return args.length === 1 && lengthPx(args[0]) !== null ? make(1, 0, 0, 1, 0, lengthPx(args[0])) : null;
+  if (name === "translatez") return args.length === 1 && lengthPx(args[0]) !== null ? make() : null;
+  if (name === "rotate" || name === "rotatez") {
+    const t = args.length === 1 ? angleRad(args[0]) : null;
+    return t === null ? null : make(Math.cos(t), Math.sin(t), -Math.sin(t), Math.cos(t));
+  }
+  if (name === "rotatex" || name === "rotatey") {
+    const t = args.length === 1 ? angleRad(args[0]) : null; // edge-on rotation projects to cos(t) (no perspective allowed)
+    if (t === null) return null;
+    return name === "rotatex" ? make(1, 0, 0, Math.cos(t)) : make(Math.cos(t), 0, 0, 1);
+  }
+  if (name === "skew" || name === "skewx" || name === "skewy") {
+    if (args.length < 1 || args.length > (name === "skew" ? 2 : 1)) return null;
+    const ax = angleRad(args[0]);
+    const ay = name === "skew" && args.length === 2 ? angleRad(args[1]) : 0;
+    if (ax === null || ay === null) return null;
+    if (name === "skewy") return make(1, Math.tan(ax), 0, 1);
+    return make(1, Math.tan(ay), Math.tan(ax), 1);
+  }
+  if (name === "matrix") {
+    if (args.length !== 6) return null;
+    const v = args.map(plainNumber);
+    return all(v) ? make(...v) : null;
+  }
+  if (name === "matrix3d") {
+    if (args.length !== 16) return null;
+    const v = args.map(plainNumber);
+    // Perspective components must be the identity; otherwise the projected footprint is unprovable.
+    if (!all(v) || v[3] !== 0 || v[7] !== 0 || v[11] !== 0 || v[15] !== 1) return null;
+    return make(v[0], v[1], v[4], v[5], v[12], v[13]);
+  }
+  return null; // perspective(), rotate3d(), var(), calc(), unknown functions ...
 }
 
-// transform/scale: every scale axis (and matrix a/d diagonal) must be provably non-zero.
-function scaleViolation(prop, value) {
+// transform / -webkit-transform / scale / translate / rotate value -> { matrix } or { problem }.
+function transformAffine(prop, value) {
   const terms = readTerms(value);
-  if (terms === null) return `${prop}:${value} has unbalanced parentheses (unprovable)`;
-  if (terms.length === 1 && terms[0].args === null && ["none", "initial", "unset"].includes(terms[0].name)) return null;
+  if (terms === null) return { problem: `${prop}:${value} has unbalanced parentheses (unprovable)` };
+  if (terms.length === 1 && terms[0].args === null && ["none", "initial", "unset"].includes(terms[0].name)) return { matrix: IDENTITY };
+  const unprovable = { problem: `${prop}:${value} cannot be proven to keep the opener reachable` };
   if (prop === "scale") {
-    // scale: <x> [<y> [<z>]]; x and y are the visible axes.
-    const ok = terms.length >= 1 && terms.length <= 3 && terms.slice(0, 2).every((term) => provablyNonzeroScale(term.text));
-    return ok ? null : `scale:${value} collapses the opener or cannot be proven non-zero`;
+    if (terms.length < 1 || terms.length > 3) return unprovable;
+    const f = terms.map((term) => scaleFactor(term.text));
+    return f.every((v) => v !== null) ? { matrix: { ...IDENTITY, a: f[0], d: f.length > 1 ? f[1] : f[0] } } : unprovable;
   }
+  if (prop === "translate") {
+    if (terms.length < 1 || terms.length > 3) return unprovable;
+    const l = terms.map((term) => lengthPx(term.text));
+    return l.every((v) => v !== null) ? { matrix: { ...IDENTITY, e: l[0], f: l.length > 1 ? l[1] : 0 } } : unprovable;
+  }
+  if (prop === "rotate") {
+    // rotate: <angle> | [x|y|z] <angle>
+    if (terms.length < 1 || terms.length > 2) return unprovable;
+    const axis = terms.length === 2 ? terms[0].text : "z";
+    const t = angleRad(terms[terms.length - 1].text);
+    if (t === null || !["x", "y", "z"].includes(axis)) return unprovable;
+    const matrix = axis === "x" ? { ...IDENTITY, d: Math.cos(t) } : axis === "y" ? { ...IDENTITY, a: Math.cos(t) } : transformTermAffine("rotate", [terms[terms.length - 1].text]);
+    return { matrix };
+  }
+  let matrix = IDENTITY;
   for (const { name, args, text } of terms) {
-    if (args === null) return `transform:${value} has unprovable term "${text}"`;
-    let axes = null;
-    if (name === "scale") axes = [args[0], args.length > 1 ? args[1] : args[0]];
-    else if (name === "scale3d") axes = [args[0], args[1]];
-    else if (name === "scalex" || name === "scaley") axes = [args[0]];
-    else if (name === "matrix") axes = [args[0], args[3]]; // a, d
-    else if (name === "matrix3d") axes = [args[0], args[5]]; // m11, m22
-    else if (name === "var" || name === "calc" || name === "") return `transform:${value} cannot be proven to keep the opener`;
-    if (axes && !axes.every(provablyNonzeroScale)) return `transform:${value} scales the opener to nothing or cannot be proven non-zero`;
+    if (args === null) return { problem: `${prop}:${value} has unprovable term "${text}"` };
+    const affine = transformTermAffine(name, args);
+    if (affine === null) return { problem: `${prop}:${value} has term "${text}" that cannot be proven reachable (zero/var()/calc()/unknown)` };
+    matrix = multiplyAffine(matrix, affine);
+  }
+  return { matrix };
+}
+
+// Linear part must not collapse (determinant, via smallest singular value) and the net move must stay bounded.
+function geometryViolation(label, m) {
+  const det = m.a * m.d - m.b * m.c;
+  const sum = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d;
+  const spread = Math.sqrt(Math.max(0, sum * sum - 4 * det * det));
+  const largest = Math.sqrt((sum + spread) / 2);
+  const smallest = largest === 0 ? 0 : Math.abs(det) / largest;
+  if (!Number.isFinite(smallest) || smallest < MIN_EFFECTIVE_SCALE - 1e-9) {
+    return `${label} shrinks/flattens the opener (determinant ${det}, minimum effective scale ${smallest} < ${MIN_EFFECTIVE_SCALE})`;
+  }
+  const moved = Math.hypot(m.e, m.f);
+  if (!Number.isFinite(moved) || moved > MAX_TRANSLATE_PX + 1e-9) {
+    return `${label} moves the opener ${moved}px (> ${MAX_TRANSLATE_PX}px), possibly out of reach`;
   }
   return null;
 }
 
-// filter: any opacity() stage below 1 (alone or inside a filter chain) fades the opener out.
-function filterViolation(value) {
-  for (const stage of value.matchAll(/opacity\(\s*([^)]*)\)/g)) {
-    const factor = opacityFactor(stage[1]);
-    if (factor === null || factor < 1) return `filter:${value} fades the opener out`;
+// Every transform-family declaration in a rule: each one alone, then (when several) composed in CSS order
+// translate -> rotate -> scale -> transform, because they stack on one element.
+function transformViolations(decls) {
+  const order = { translate: 0, rotate: 1, scale: 2, transform: 3, "-webkit-transform": 3 };
+  const family = decls.filter(({ prop }) => prop in order);
+  const found = [];
+  const matrices = [];
+  for (const { prop, value } of family) {
+    const result = transformAffine(prop, value);
+    const problem = result.problem || geometryViolation(`${prop}:${value}`, result.matrix);
+    if (problem) found.push(problem);
+    else matrices.push({ rank: order[prop], matrix: result.matrix, text: `${prop}:${value}` });
+  }
+  if (found.length === 0 && matrices.length > 1) {
+    const combined = matrices
+      .sort((x, y) => x.rank - y.rank)
+      .reduce((acc, { matrix }) => multiplyAffine(acc, matrix), IDENTITY);
+    const problem = geometryViolation(`combined ${matrices.map((entry) => entry.text).join(" + ")}`, combined);
+    if (problem) found.push(problem);
+  }
+  return found;
+}
+
+// ff7 (seat3 D3): filter. Every stage must be a known, provably non-hiding function; url(), unknown
+// functions, inherit/revert and unresolved var() fail closed. A lone var() is resolved through every
+// definition/fallback (resolveCandidates) and each candidate must itself be safe.
+function filterStageViolation(name, args) {
+  const arg = args.length === 1 ? args[0] : null;
+  if (name === "opacity") {
+    const factor = arg === null ? null : opacityFactor(arg);
+    return factor !== null && factor >= 1 ? null : `opacity(${args.join(",")}) fades the opener out`;
+  }
+  if (name === "brightness" || name === "contrast") {
+    const factor = arg === null ? null : scaleFactor(arg);
+    return factor !== null && factor >= 0.5 ? null : `${name}(${args.join(",")}) can blank the opener out`;
+  }
+  if (name === "blur") {
+    const px = arg === null ? null : lengthPx(arg);
+    return px !== null && px >= 0 && px <= 2 ? null : `blur(${args.join(",")}) can smear the opener away`;
+  }
+  if (name === "grayscale" || name === "sepia" || name === "invert" || name === "saturate") {
+    return arg === "" || (arg !== null && scaleFactor(arg) !== null) ? null : `${name}(${args.join(",")}) is not provably numeric`;
+  }
+  if (name === "hue-rotate") return arg === "" || (arg !== null && angleRad(arg) !== null) ? null : `hue-rotate(${args.join(",")}) is not provably numeric`;
+  if (name === "drop-shadow") return arg ? null : "drop-shadow() is malformed"; // adds a shadow; never hides the element
+  return `${name}(...) is unknown/unprovable (url(), var() ...)`;
+}
+
+function filterViolation(prop, value, defs) {
+  const candidates = resolveCandidates(value, defs);
+  if (candidates === null) return `${prop}:${value} cannot be resolved (var() undefined, cyclic or unbalanced)`;
+  for (const candidate of candidates) {
+    const terms = readTerms(candidate);
+    if (terms === null || terms.length === 0) return `${prop}:${value} is unbalanced or empty (unprovable)`;
+    if (terms.length === 1 && terms[0].args === null && ["none", "initial", "unset"].includes(terms[0].name)) continue;
+    for (const { name, args, text } of terms) {
+      if (args === null) return `${prop}:${value} has unprovable keyword "${text}" (inherit/revert/...)`;
+      const problem = filterStageViolation(name, args);
+      if (problem) return `${prop}:${value} can hide the opener: ${problem}`;
+    }
   }
   return null;
 }
@@ -267,7 +490,7 @@ function collectCustomProperties(...sources) {
     defs.get(key).push(value);
   };
   for (const source of sources) {
-    const text = source.replace(/\/\*[\s\S]*?\*\//g, "");
+    const text = decodeCssEscapes(source.replace(/\/\*[\s\S]*?\*\//g, ""));
     for (const m of text.matchAll(/(--[\w-]+)\s*:\s*([^;{}"'<]*)/g)) add(m[1], m[2]);
     for (const m of text.matchAll(/@property\s+(--[\w-]+)\s*\{[^}]*?initial-value\s*:\s*([^;}]*)/g)) add(m[1], m[2]);
   }
@@ -298,7 +521,7 @@ function resolveCandidates(value, defs, trail = []) {
 }
 
 // visibility / content-visibility: every resolvable candidate must be a provably non-hiding keyword.
-// `content-visibility:auto` is rejected too (it may skip painting the opener); inherit/revert depend
+// `content-visibility:auto` is permitted (ff7 D4: the browser still paints an on-screen opener); inherit/revert depend
 // on an ancestor we cannot see, so they fail closed as well.
 function keywordViolation(prop, value, defs, safe) {
   const candidates = resolveCandidates(value, defs);
@@ -378,14 +601,14 @@ function hidingViolations(body, defs = PAGE_DEFS) {
   for (const { prop, value } of declarationList(body)) {
     let problem = null;
     if (MASK_PROP.test(prop)) problem = maskViolation(prop, value);
-    else if (prop === "content-visibility") problem = keywordViolation(prop, value, defs, ["visible", "initial", "unset"]);
+    else if (prop === "content-visibility") problem = keywordViolation(prop, value, defs, ["visible", "auto", "initial", "unset"]);
     else if (prop === "visibility") problem = keywordViolation(prop, value, defs, ["visible", "initial", "unset"]);
     else if (prop === "opacity") problem = opacityViolation(value);
     else if (prop === "clip-path" || prop === "-webkit-clip-path") problem = clipPathViolation(value);
-    else if (prop === "transform" || prop === "-webkit-transform" || prop === "scale") problem = scaleViolation(prop, value);
-    else if (prop === "filter" || prop === "-webkit-filter") problem = filterViolation(value);
+    else if (prop === "filter" || prop === "-webkit-filter") problem = filterViolation(prop, value, defs);
     if (problem) found.push(problem);
   }
+  found.push(...transformViolations(declarationList(body))); // transform/scale/translate/rotate: per declaration + composed
   return found;
 }
 
@@ -430,10 +653,10 @@ test("guard self-test: hiding mutations fail, clean opener declarations pass", (
     "mask:linear-gradient(#000, #000) no-repeat 0 0 / 0 0", "mask:url(m.svg) no-repeat center", "-webkit-mask-box-image:url(m.png)",
     "mask-size:0", "mask-repeat:no-repeat", "mask-mode:luminance", "-webkit-mask-size:0 0", "mask-border-source:url(m.png)",
     // ff6 (seat3 F2): content-visibility / visibility dispatched with var() fallback resolution.
-    "content-visibility:hidden", "content-visibility:HIDDEN !important", "content-visibility:auto", "content-visibility:var(--x, hidden)",
+    "content-visibility:hidden", "content-visibility:HIDDEN !important", "content-visibility:var(--x, hidden)",
     "content-visibility: var(--x,hidden)", "content-visibility:var(--x)", "content-visibility:var(--a, var(--b, hidden))",
     "content-visibility:var(--defd, visible)", "content-visibility:var(--cyc, visible)", "content-visibility:var(--x, visible",
-    "content-visibility:inherit", "content-visibility:var(--x, auto)", "content-visibility:var(--defd)",
+    "content-visibility:inherit", "content-visibility:var(--defd)",
     "visibility:var(--x, hidden)", "visibility:hidden", "visibility:collapse", "visibility:var(--defd, visible)", "visibility:var(--x)",
   ];
   for (const decls of hides) {
@@ -482,7 +705,7 @@ test("mobile opener rules never hide or disable the openers (visibility/opacity/
 test("mobile openers keep a tappable size (min-height >= 36px or equivalent vertical padding)", () => {
   const rules = parseRules(mobileBlock(css));
   for (const cls of [".cram-open-study", ".fsr-open-study"]) {
-    const matching = rules.filter((rule) => rule.selectors.some((s) => s.includes(cls) && !INTENTIONALLY_HIDDEN.test(s)));
+    const matching = rules.filter((rule) => rule.selectors.some((s) => s.includes(cls) && !targetsOnlyHiddenControl(s)));
     assert.ok(matching.length > 0, `${cls} needs an explicit mobile rule`);
     const tappable = matching.some((rule) => {
       const minHeight = px(rule.decls["min-height"]);
@@ -524,4 +747,105 @@ test("320px layout guard: header-actions wraps and opener rules cap their width"
       );
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// PR #6 fix-forward 7 (seat3 retest D1-D6): fail-first regression tests.
+// ---------------------------------------------------------------------------
+
+const ff7Hides = (decls, defs = TEST_DEFS) => assert.ok(hidingViolations(decls, defs).length > 0, `guard must fail for { ${decls} }`);
+const ff7Clean = (decls, defs = TEST_DEFS) => assert.deepEqual(hidingViolations(decls, defs), [], `guard must pass for { ${decls} }`);
+
+test("ff7 D1: matrix()/matrix3d() are judged by determinant, not diagonals", () => {
+  for (const d of [
+    "transform:matrix(1,1,1,1,0,0)", "transform:matrix(2,1,2,1,0,0)", "transform:matrix(1,0,1,0,0,0)",
+    "transform:matrix(0.5,0.5,0.5,0.5,0,0)", "transform:matrix(1,2,0.5,1,0,0)",
+    "transform:matrix3d(1,1,0,0, 1,1,0,0, 0,0,1,0, 0,0,0,1)",
+    "-webkit-transform:matrix(1,1,1,1,0,0)",
+  ]) ff7Hides(d);
+  for (const d of [
+    "transform:matrix(0,1,-1,0,0,0)", "transform:matrix(0,-1,1,0,0,0)", "transform:matrix(-1,0,0,1,0,0)",
+    "transform:matrix(1,0.2,-0.2,1,0,0)",
+    "transform:matrix3d(0,1,0,0, -1,0,0,0, 0,0,1,0, 0,0,0,1)",
+  ]) ff7Clean(d);
+});
+
+test("ff7 D2: CSS hex escapes are decoded before property/function/keyword matching", () => {
+  for (const d of [
+    "transform:sc\\61le(0)", "trans\\66orm:scale(0)", "\\74ransform:scale(0)", "opac\\69ty:0", "opacity:\\30", "OPAC\\49TY:0",
+    "m\\61sk-image:linear-gradient(transparent, transparent)", "-webkit-m\\61sk-image:url(m.png)", "m\\61sk-image:url(m.png)",
+    "cl\\69p-path:inset(100%)", "f\\69lter:opacity(0)", "filter:\\6fpacity(0)", "v\\69sibility:hidden", "visibility:h\\69dden",
+    "content-v\\69sibility:hidden", "opacity:0 !\\69mportant", "tr\\61nsform:sc\\61le(0.001)",
+  ]) ff7Hides(d);
+  ff7Clean("opac\\69ty:1");
+  ff7Clean("trans\\66orm:scale(1)");
+  // Escaped selectors and escaped properties inside an opener rule body.
+  const block = ".fsr-open-st\\75 dy{ opac\\69ty:0 }\n#fsrOpenBtn{ d\\69splay:none }";
+  const rules = openerRules(block);
+  assert.equal(rules.length, 2, "escaped opener selectors must still be recognised as opener rules");
+  assert.ok(hidingViolations(rules[0].body).length > 0, "escaped opacity:0 must be flagged on the opener rule");
+  assert.match(rules[1].body, /display\s*:\s*none/i, "rule body must expose decoded display:none");
+});
+
+test("ff7 D3: filter fails closed on unresolved/hiding values, resolves provably safe ones", () => {
+  for (const d of [
+    "filter:var(--x)", "-webkit-filter:var(--x)", "filter:inherit", "-webkit-filter:inherit", "filter:revert", "filter:revert-layer",
+    "filter:url(#hide)", "-webkit-filter:url(#hide)", "filter:url(#hide) blur(0)", "filter:var(--hidef)", "filter:var(--nope, opacity(0))",
+    "filter:var(--x, url(#h))", "filter:opacity(var(--o))", "filter:blur(var(--b))", "filter:brightness(0)", "filter:contrast(0)",
+    "filter:blur(100px)", "filter:opacity(calc(0))", "filter:bogus(1)", "filter:blur(1px", "filter:foo",
+  ]) ff7Hides(d);
+  const defs = new Map([...TEST_DEFS, ["--okf", ["none"]], ["--blurry", ["blur(1px) drop-shadow(0 1px 2px #000)"]], ["--hidef", ["opacity(0)"]]]);
+  ff7Hides("filter:var(--hidef)", defs);
+  for (const d of ["filter:var(--okf)", "filter:var(--blurry)", "filter:var(--undef, none)", "filter:var(--undef, blur(0))", "-webkit-filter:var(--okf)"]) ff7Clean(d, defs);
+  for (const d of ["filter:none", "filter:initial", "filter:unset", "filter:opacity(1)", "filter:blur(0) drop-shadow(0 1px 2px #000)", "filter:grayscale(1)", "filter:brightness(1.1) contrast(1)"]) ff7Clean(d, defs);
+});
+
+test("ff7 D4: content-visibility:auto is permitted; hidden and unresolved var() stay guarded", () => {
+  for (const d of ["content-visibility:auto", "content-visibility:AUTO !important", "content-visibility:var(--x, auto)", "content-visibility:visible", "content-visibility:initial", "content-visibility:unset"]) ff7Clean(d);
+  for (const d of ["content-visibility:hidden", "content-visibility:var(--x)", "content-visibility:var(--x, hidden)", "content-visibility:inherit", "content-visibility:revert", "content-visibility:var(--defd, auto)"]) ff7Hides(d);
+  ff7Hides("visibility:auto");
+});
+
+test("ff7 D5: transforms must keep provably reachable geometry (min effective scale, bounded translation)", () => {
+  for (const d of [
+    "transform:scale(0.001)", "transform:scale(0.1)", "transform:scale(0.49)", "scale:0.001", "scale:1% 1%", "scale:0.01 1", "transform:scaleX(0.01)",
+    "transform:scale(0.6) scale(0.6)", "transform:scale(0.7) matrix(0.5,0,0,0.5,0,0)", "transform:matrix(0.001,0,0,0.001,0,0)", "transform:matrix(1,0,0,0.001,0,0)",
+    "transform:matrix3d(0.01,0,0,0, 0,0.01,0,0, 0,0,1,0, 0,0,0,1)", "transform:skewX(89.99deg)", "transform:rotateY(90deg)", "transform:rotateX(89.9deg)",
+    "transform:translateX(10000px)", "transform:translateY(-10000px)", "transform:translate(500px, 0)", "transform:translate3d(0, 0, 0) translateX(1e9px)",
+    "transform:translateX(100vw)", "transform:translateX(calc(1px + 2px))", "transform:translateX(var(--t))", "transform:translateX(-200%)", "transform:translateX(1000rem)",
+    "transform:matrix(1,0,0,1,10000,0)", "transform:matrix(1,0,0,1,0,-10000)", "transform:matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,0, 9999,0,0,1)",
+    "transform:scale(0.5) translateX(400px)", "translate:10000px", "translate:0 10000px", "rotate:y 90deg", "transform:perspective(1px) rotateY(80deg)",
+    "transform:rotate3d(1,0,0,90deg)", "-webkit-transform:scale(0.001)", "-webkit-transform:translateX(10000px)",
+    "scale:0.6; transform:scale(0.6)", "translate:40px; transform:translateX(40px)",
+  ]) ff7Hides(d);
+  for (const d of [
+    "transform:scale(0.5)", "transform:scale(0.98)", "scale:50% 50%", "transform:translateY(2px) scale(0.98)", "transform:translateX(-20px)", "transform:translate(10px, -10px)",
+    "transform:rotate(180deg)", "transform:rotate(0.5turn)", "transform:rotate(-1deg) scale(1)", "transform:scale(-1, 1)", "transform:matrix(1,0,0,1,12,-8)",
+    "transform:matrix(0.98,0,0,0.98,0,0)", "transform:translate3d(0,0,0)", "transform:translateX(0)", "transform:translateY(1px)", "transform:translateX(1rem)",
+    "transform:translate(0, 0) scale(1)", "translate:4px", "rotate:1deg", "scale:2",
+  ]) ff7Clean(d);
+});
+
+test("ff7 D6: openerRules exempts only rules whose subject is the hidden control, never an ancestor of the opener", () => {
+  const block = [
+    ".workspace-actions:has(.nav-buttons){display:none}",
+    "#flashcardsWorkspace .workspace-actions:has(> .nav-buttons){display:none}",
+    ".header-actions:has(#shuffleBtn){display:none}",
+    ".header-actions:has(#resetBtn), .x{opacity:0}",
+    ".workspace-actions:not(.nav-buttons){display:none}",
+    ".workspace-actions.nav-buttons{display:none}",
+    ".nav-buttons:has(.fsr-open-study){display:none}",
+    ":is(.nav-buttons, .workspace-actions){display:none}",
+  ].join("\n");
+  const rules = openerRules(block);
+  assert.equal(rules.length, 8, `every rule that can hide an ancestor/opener must stay in scope: ${rules.map((r) => r.selectors.join(",")).join(" | ")}`);
+  for (const rule of rules) assert.match(rule.body, /display\s*:\s*none|opacity\s*:\s*0/i);
+  // The legitimate exemptions (rule subject IS the hidden control) remain exempt.
+  const exempt = [
+    "#flashcardsWorkspace .workspace-actions .nav-buttons{display:none}", ".nav-buttons{display:none}", "#shuffleBtn{display:none}",
+    ".header-actions #resetBtn{display:none}", ".workspace-actions > .nav-buttons{display:none}", ".nav-buttons .btn-nav{display:none}",
+  ];
+  for (const rule of exempt) assert.deepEqual(openerRules(rule), [], `${rule} targets only the intentionally hidden control`);
+  // Real mobile CSS: the actual opener rules are still found and clean.
+  assert.ok(openerRules(mobileBlock(css)).length >= 3);
 });
