@@ -4,6 +4,6 @@
   "version": "0.0.0",
   "description": "Public compiled TRSS deployment (GitHub Pages)",
   "scripts": {
-    "test": "node --test tests/phone-reachability.test.mjs tests/exam-countdown-probe-timeout.test.mjs tests/phone-rendered-viewport.test.mjs"
+    "test": "node --test tests/phone-reachability.test.mjs tests/exam-countdown-probe-timeout.test.mjs tests/exam-countdown-concurrency.test.mjs tests/phone-rendered-viewport.test.mjs"
   }
 }

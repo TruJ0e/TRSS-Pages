@@ -241,68 +241,136 @@
   // cancels the network where supported; the timer race is the guarantee when
   // a slow-drip body or a runtime without AbortSignal/AbortController would
   // otherwise leave the probe pending.
-  function boundedProbe(task, timeoutMs) {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("schedule probe timed out")), timeoutMs);
+  //
+  // startProbe owns the single deadline timer and the AbortController, and
+  // exposes cancel() so a superseded or stopped probe releases its timer and
+  // network immediately instead of living until the deadline.
+  function startProbe(task, timeoutMs) {
+    let settled = false;
+    let timer;
+    let rejectProbe;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const abort = () => {
+      try { if (controller) controller.abort(); } catch (_error) { /* best effort */ }
+    };
+    const promise = new Promise((resolve, reject) => {
+      const settle = (fn, value) => {
+        if (settled) return false;
+        settled = true;
+        clearTimeout(timer);
+        fn(value);
+        return true;
+      };
+      rejectProbe = (error) => settle(reject, error);
+      timer = setTimeout(() => {
+        if (settle(reject, new Error("schedule probe timed out"))) abort();
+      }, timeoutMs);
       let pending;
       try {
-        pending = Promise.resolve(task(probeSignal(timeoutMs)));
+        pending = Promise.resolve(task(controller ? controller.signal : undefined));
       } catch (error) {
-        clearTimeout(timer);
-        reject(error);
+        settle(reject, error);
         return;
       }
       pending.then(
-        (value) => { clearTimeout(timer); resolve(value); },
-        (error) => { clearTimeout(timer); reject(error); },
+        (value) => { settle(resolve, value); },
+        (error) => { settle(reject, error); },
       );
     });
+    return {
+      promise,
+      cancel() {
+        if (!rejectProbe(new Error("schedule probe cancelled"))) return;
+        abort();
+      },
+    };
   }
+
+  function boundedProbe(task, timeoutMs) {
+    return startProbe(task, timeoutMs).promise;
+  }
+
+  // One live controller per mount: a second init() (for example the automatic
+  // DOMContentLoaded init plus a manual one) returns the running controller
+  // instead of stacking another fetch, interval and listener set.
+  const liveControllers = typeof WeakMap === "function" ? new WeakMap() : null;
 
   function init(options = {}) {
     if (typeof document === "undefined" || typeof fetch !== "function") return null;
     const mount = document.getElementById(options.mountId || "examCountdown");
     if (!mount) return null;
+    const existing = liveControllers && liveControllers.get(mount);
+    if (existing) return existing;
     const scheduleUrl = options.scheduleUrl || "exam-schedule.json";
     const probeTimeoutMs = Number.isFinite(options.probeTimeoutMs)
       ? options.probeTimeoutMs
       : DEFAULT_PROBE_TIMEOUT_MS;
     let stopped = false;
+    let generation = 0;
+    let activeProbe = null;
 
+    function cancelActiveProbe() {
+      const probe = activeProbe;
+      activeProbe = null;
+      if (probe) probe.cancel();
+    }
+
+    // Latest-wins: starting a probe cancels the previous one, and only the
+    // probe that still holds the newest generation (and a running controller)
+    // may touch the mount, whether it succeeded or failed.
     async function refresh() {
       if (stopped) return;
+      cancelActiveProbe();
+      generation += 1;
+      const id = generation;
+      const probe = startProbe(async (signal) => {
+        const response = await fetch(scheduleUrl, {
+          cache: "no-cache",
+          credentials: "same-origin",
+          signal,
+        });
+        if (!response.ok) throw new Error(`schedule HTTP ${response.status}`);
+        return response.json();
+      }, probeTimeoutMs);
+      activeProbe = probe;
+      const isCurrent = () => !stopped && id === generation;
       try {
-        const config = await boundedProbe(async (signal) => {
-          const response = await fetch(scheduleUrl, {
-            cache: "no-cache",
-            credentials: "same-origin",
-            signal,
-          });
-          if (!response.ok) throw new Error(`schedule HTTP ${response.status}`);
-          return response.json();
-        }, probeTimeoutMs);
+        const config = await probe.promise;
+        if (!isCurrent()) return;
         renderCountdown(mount, deriveCountdown(config, new Date()));
       } catch (_error) {
+        if (!isCurrent()) return;
         renderCountdown(mount, null);
+      } finally {
+        if (activeProbe === probe) activeProbe = null;
       }
     }
 
     function onVisibility() {
       if (!document.hidden) refresh();
     }
+    function onFocus() {
+      refresh();
+    }
     document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("focus", refresh);
+    window.addEventListener("focus", onFocus);
     const timer = window.setInterval(refresh, 60000);
-    refresh();
-    return {
+    const controller = {
       refresh,
       stop() {
+        if (stopped) return;
         stopped = true;
+        generation += 1;
+        cancelActiveProbe();
         document.removeEventListener("visibilitychange", onVisibility);
-        window.removeEventListener("focus", refresh);
+        window.removeEventListener("focus", onFocus);
         window.clearInterval(timer);
+        if (liveControllers && liveControllers.get(mount) === controller) liveControllers.delete(mount);
       },
     };
+    if (liveControllers) liveControllers.set(mount, controller);
+    refresh();
+    return controller;
   }
 
   if (typeof document !== "undefined") {
