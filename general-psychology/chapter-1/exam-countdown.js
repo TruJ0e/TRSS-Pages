@@ -259,32 +259,54 @@
     });
   }
 
+  // One live controller per mount: a second init() for the same mount returns
+  // the existing controller instead of stacking another interval/initial probe.
+  const liveControllers = new WeakMap();
+
   function init(options = {}) {
     if (typeof document === "undefined" || typeof fetch !== "function") return null;
     const mount = document.getElementById(options.mountId || "examCountdown");
     if (!mount) return null;
+    const existing = liveControllers.get(mount);
+    if (existing) return existing;
     const scheduleUrl = options.scheduleUrl || "exam-schedule.json";
     const probeTimeoutMs = Number.isFinite(options.probeTimeoutMs)
       ? options.probeTimeoutMs
       : DEFAULT_PROBE_TIMEOUT_MS;
     let stopped = false;
+    // Overlapping refresh() calls share one in-flight probe (one deadline timer),
+    // and a monotonic generation guards every render so a settlement that is
+    // stale (superseded) or arrives after stop() can never touch the mount.
+    let generation = 0;
+    let inFlight = null;
 
-    async function refresh() {
-      if (stopped) return;
-      try {
-        const config = await boundedProbe(async (signal) => {
-          const response = await fetch(scheduleUrl, {
-            cache: "no-cache",
-            credentials: "same-origin",
-            signal,
-          });
-          if (!response.ok) throw new Error(`schedule HTTP ${response.status}`);
-          return response.json();
-        }, probeTimeoutMs);
-        renderCountdown(mount, deriveCountdown(config, new Date()));
-      } catch (_error) {
-        renderCountdown(mount, null);
-      }
+    function refresh() {
+      if (stopped) return Promise.resolve();
+      if (inFlight) return inFlight;
+      const ticket = ++generation;
+      const isCurrent = () => !stopped && ticket === generation;
+      const run = (async () => {
+        try {
+          const config = await boundedProbe(async (signal) => {
+            const response = await fetch(scheduleUrl, {
+              cache: "no-cache",
+              credentials: "same-origin",
+              signal,
+            });
+            if (!response.ok) throw new Error(`schedule HTTP ${response.status}`);
+            return response.json();
+          }, probeTimeoutMs);
+          if (!isCurrent()) return;
+          renderCountdown(mount, deriveCountdown(config, new Date()));
+        } catch (_error) {
+          if (!isCurrent()) return;
+          renderCountdown(mount, null);
+        } finally {
+          if (inFlight === run) inFlight = null;
+        }
+      })();
+      inFlight = run;
+      return run;
     }
 
     function onVisibility() {
@@ -293,16 +315,22 @@
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("focus", refresh);
     const timer = window.setInterval(refresh, 60000);
-    refresh();
-    return {
+    const controller = {
       refresh,
       stop() {
+        if (stopped) return;
         stopped = true;
+        generation += 1; // invalidate any outstanding probe's pending render
+        inFlight = null;
+        if (liveControllers.get(mount) === controller) liveControllers.delete(mount);
         document.removeEventListener("visibilitychange", onVisibility);
         window.removeEventListener("focus", refresh);
         window.clearInterval(timer);
       },
     };
+    liveControllers.set(mount, controller);
+    refresh();
+    return controller;
   }
 
   if (typeof document !== "undefined") {
