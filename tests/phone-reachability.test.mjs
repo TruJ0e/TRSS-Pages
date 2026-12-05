@@ -253,12 +253,134 @@ function filterViolation(value) {
   return null;
 }
 
+// --- ff6 (seat3 F1/F2): mask images, content-visibility and var() fallback resolution -----------
+
+// Every custom-property definition visible in the given sources (stylesheet, inline styles in the
+// page, @property initial-value): lowercase name -> [every lowercase value seen]. A property that is
+// defined several times (or in several places) contributes ALL of its values, never just the last.
+function collectCustomProperties(...sources) {
+  const defs = new Map();
+  const add = (name, raw) => {
+    const key = name.toLowerCase();
+    const value = raw.replace(/!\s*important\s*$/i, "").trim().toLowerCase();
+    if (!defs.has(key)) defs.set(key, []);
+    defs.get(key).push(value);
+  };
+  for (const source of sources) {
+    const text = source.replace(/\/\*[\s\S]*?\*\//g, "");
+    for (const m of text.matchAll(/(--[\w-]+)\s*:\s*([^;{}"'<]*)/g)) add(m[1], m[2]);
+    for (const m of text.matchAll(/@property\s+(--[\w-]+)\s*\{[^}]*?initial-value\s*:\s*([^;}]*)/g)) add(m[1], m[2]);
+  }
+  return defs;
+}
+
+// Every value a declaration could resolve to once var() is expanded: each definition of the custom
+// property AND its fallback, recursively. null = unprovable (undefined with no fallback, a cycle,
+// unbalanced parentheses, absurd nesting) and the caller must fail closed.
+function resolveCandidates(value, defs, trail = []) {
+  const terms = readTerms(value.trim());
+  if (terms === null) return null;
+  if (terms.length !== 1) return [value.trim()];
+  const [term] = terms;
+  if (term.name !== "var" || term.args === null) return [term.text];
+  const [name, ...fallback] = term.args;
+  if (!/^--[\w-]+$/.test(name) || trail.includes(name) || trail.length >= 8) return null;
+  const sources = [...(defs.get(name) || [])];
+  if (fallback.length) sources.push(fallback.join(","));
+  if (sources.length === 0) return null;
+  const out = [];
+  for (const source of sources) {
+    const resolved = resolveCandidates(source, defs, [...trail, name]);
+    if (resolved === null) return null;
+    out.push(...resolved);
+  }
+  return out;
+}
+
+// visibility / content-visibility: every resolvable candidate must be a provably non-hiding keyword.
+// `content-visibility:auto` is rejected too (it may skip painting the opener); inherit/revert depend
+// on an ancestor we cannot see, so they fail closed as well.
+function keywordViolation(prop, value, defs, safe) {
+  const candidates = resolveCandidates(value, defs);
+  if (candidates === null) return `${prop}:${value} cannot be resolved (var() undefined, cyclic or unbalanced)`;
+  const bad = candidates.find((candidate) => !safe.includes(candidate));
+  return bad === undefined ? null : `${prop}:${value} can hide the opener (resolves to "${bad}")`;
+}
+
+const NAMED_OPAQUE = new Set(["black", "white", "red", "green", "blue", "gray", "grey", "silver", "yellow", "orange", "purple", "navy", "teal", "maroon", "lime", "aqua", "fuchsia", "olive"]);
+
+// Colors that are provably fully opaque: hex (3/6 digits, or 4/8 digits ending in full alpha), a short
+// list of opaque named colors, and rgb()/hsl()/hwb() whose alpha is a plain number/percentage >= 1.
+// transparent, currentcolor, var(), calc(), relative colors, color-mix(), lab() etc. all fail closed.
+function isOpaqueColor(token) {
+  const text = token.trim();
+  if (/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/.test(text)) return true;
+  if (/^#[0-9a-f]{3}f$/.test(text) || /^#[0-9a-f]{6}ff$/.test(text)) return true;
+  if (NAMED_OPAQUE.has(text)) return true;
+  const terms = readTerms(text);
+  const fn = terms !== null && terms.length === 1 && terms[0].args !== null ? terms[0] : null;
+  if (!fn || !["rgb", "rgba", "hsl", "hsla", "hwb"].includes(fn.name)) return false;
+  const inner = text.slice(text.indexOf("(") + 1, -1);
+  if (/\b(?:var|calc|env|attr|from|min|max|clamp)\b/.test(inner)) return false;
+  let alpha = null;
+  if (inner.includes("/")) {
+    alpha = inner.slice(inner.indexOf("/") + 1).trim();
+  } else if (fn.args.length === 4) {
+    alpha = fn.args[3];
+  } else if (fn.args.length !== 3 && !/^[^,]+$/.test(inner)) {
+    return false;
+  }
+  if (alpha === null) return true;
+  const factor = opacityFactor(alpha);
+  return factor !== null && factor >= 1;
+}
+
+// One gradient argument is either configuration (direction, shape, position, `in <space>`), a bare
+// color hint (a single position), or a color stop (opaque color + up to two positions).
+const GRADIENT_CONFIG = /^(?:to\s|from\s|at\s|in\s|circle\b|ellipse\b|closest-|farthest-|[+-]?\.?\d)/;
+function gradientArgSafe(arg) {
+  const text = arg.trim();
+  if (!text) return false;
+  if (GRADIENT_CONFIG.test(text) && /^[a-z0-9\s.%+\-/]+$/.test(text)) return true;
+  const terms = readTerms(text);
+  if (terms === null || terms.length < 1 || terms.length > 3) return false;
+  return isOpaqueColor(terms[0].text) && terms.slice(1).every((term) => parseNumeric(term.text) !== null);
+}
+
+// A mask image layer is acceptable only when it is `none` or a gradient whose every color stop is
+// provably fully opaque (an opaque gradient masks nothing). url(), image-set(), var() and everything
+// else are unprovable and fail closed.
+function maskLayerSafe(layer) {
+  const terms = readTerms(layer.trim());
+  if (terms === null || terms.length !== 1) return false; // extra terms: mode/size/repeat can hide
+  const [term] = terms;
+  if (term.args === null) return term.name === "none";
+  if (!/^(?:repeating-)?(?:linear|radial|conic)-gradient$/.test(term.name)) return false;
+  return term.args.length >= 2 && term.args.every(gradientArgSafe);
+}
+
+const MASK_PROP = /^(?:-webkit-)?mask(?:-|$)/;
+const MASK_IMAGE_PROP = /^(?:(?:-webkit-)?mask(?:-image)?|(?:-webkit-)?mask-border(?:-source)?|-webkit-mask-box-image(?:-source)?)$/;
+function maskViolation(prop, value) {
+  if (value === "initial" || value === "unset") return null;
+  if (MASK_IMAGE_PROP.test(prop)) {
+    const layers = splitTopLevelCommas(value);
+    return layers.every(maskLayerSafe) ? null : `${prop}:${value} can mask the opener away (only none / fully opaque gradients are provable)`;
+  }
+  return `${prop}:${value} changes the mask geometry/mode and cannot be proven non-hiding`;
+}
+
+const PAGE_DEFS = collectCustomProperties(css, html);
+
 // All value-level "present but invisible" violations in one opener rule body.
-function hidingViolations(body) {
+function hidingViolations(body, defs = PAGE_DEFS) {
   const found = [];
   for (const { prop, value } of declarationList(body)) {
     let problem = null;
-    if (prop === "opacity") problem = opacityViolation(value);
+    if (MASK_PROP.test(prop)) problem = maskViolation(prop, value);
+    else if (prop === "content-visibility") problem = keywordViolation(prop, value, defs, ["visible", "initial", "unset"]);
+    else if (prop === "visibility") problem = keywordViolation(prop, value, defs, ["visible", "initial", "unset"]);
+    else if (prop === "opacity") problem = opacityViolation(value);
     else if (prop === "clip-path" || prop === "-webkit-clip-path") problem = clipPathViolation(value);
     else if (prop === "transform" || prop === "-webkit-transform" || prop === "scale") problem = scaleViolation(prop, value);
     else if (prop === "filter" || prop === "-webkit-filter") problem = filterViolation(value);
@@ -266,6 +388,9 @@ function hidingViolations(body) {
   }
   return found;
 }
+
+// Custom properties the self-test pretends the stylesheet defines (name -> every definition seen).
+const TEST_DEFS = new Map([["--defd", ["hidden"]], ["--ok", ["visible"]], ["--cyc", ["var(--cyc)"]]]);
 
 test("guard self-test: hiding mutations fail, clean opener declarations pass", () => {
   const hides = [
@@ -293,9 +418,26 @@ test("guard self-test: hiding mutations fail, clean opener declarations pass", (
     "scale:inherit", "scale:1 calc(0)", "scale:calc(1 + 2) 0", "scale:0 0 1",
     "filter:opacity(0)", "filter:opacity(0%)", "filter:opacity(0.0)", "filter:blur(1px) opacity(0)",
     "filter:opacity(0) blur(1px)", "filter:brightness(1) opacity(0.01) contrast(1)", "-webkit-filter:opacity(0)",
+    // ff6 (seat3 F1): transparent / unprovable mask images hide the opener.
+    "mask-image:linear-gradient(transparent, transparent)", "-webkit-mask-image:linear-gradient(to bottom, #000, transparent)",
+    "mask:linear-gradient(rgba(0,0,0,0), #000)", "-webkit-mask:linear-gradient(#0000, #000)", "mask-image:linear-gradient(#0000,#000)",
+    "mask-image:url(#m)", "mask-image:url(m.svg)", "-webkit-mask-image:url(m.png)", "mask-image:var(--m)", "mask-image:var(--m, none)",
+    "mask:radial-gradient(circle, transparent 0, #000 100%)", "mask-image:linear-gradient(rgb(0 0 0 / 0), #000)",
+    "mask-image:linear-gradient(rgba(0,0,0,.5), #000)", "mask-image:linear-gradient(hsl(0 0% 0% / 0), #000)",
+    "mask-image:linear-gradient(#000, #000), url(#m)", "mask-image:linear-gradient(#000, transparent), none",
+    "mask-image:linear-gradient(currentcolor, #000)", "mask-image:linear-gradient(var(--c), #000)",
+    "mask-image:linear-gradient(#000, #000", "mask-image:image-set(url(m.png) 1x)", "mask-image:conic-gradient(from 0deg, #fff0, #000)",
+    "mask:linear-gradient(#000, #000) no-repeat 0 0 / 0 0", "mask:url(m.svg) no-repeat center", "-webkit-mask-box-image:url(m.png)",
+    "mask-size:0", "mask-repeat:no-repeat", "mask-mode:luminance", "-webkit-mask-size:0 0", "mask-border-source:url(m.png)",
+    // ff6 (seat3 F2): content-visibility / visibility dispatched with var() fallback resolution.
+    "content-visibility:hidden", "content-visibility:HIDDEN !important", "content-visibility:auto", "content-visibility:var(--x, hidden)",
+    "content-visibility: var(--x,hidden)", "content-visibility:var(--x)", "content-visibility:var(--a, var(--b, hidden))",
+    "content-visibility:var(--defd, visible)", "content-visibility:var(--cyc, visible)", "content-visibility:var(--x, visible",
+    "content-visibility:inherit", "content-visibility:var(--x, auto)", "content-visibility:var(--defd)",
+    "visibility:var(--x, hidden)", "visibility:hidden", "visibility:collapse", "visibility:var(--defd, visible)", "visibility:var(--x)",
   ];
   for (const decls of hides) {
-    assert.ok(hidingViolations(decls).length > 0, `guard must fail for { ${decls} }`);
+    assert.ok(hidingViolations(decls, TEST_DEFS).length > 0, `guard must fail for { ${decls} }`);
   }
   const clean = [
     "display:flex", "opacity:1", "opacity: 1.0 !important", "opacity:100%", "opacity:1 !important",
@@ -308,9 +450,17 @@ test("guard self-test: hiding mutations fail, clean opener declarations pass", (
     "scale:none", "scale:1 1", "scale:initial", "scale:unset", "scale:0.98", "scale:50% 50%", "transform:scale(1, 0.98)",
     "filter:none", "filter:opacity(1)", "filter:opacity(100%)", "filter:blur(0) drop-shadow(0 1px 2px #000)",
     "min-height:44px; max-width:100%; opacity:1; filter:none; clip-path:none",
+    "mask:none", "mask-image:none", "-webkit-mask-image:none", "-webkit-mask:none", "mask-image:initial", "mask-image:unset",
+    "mask-image:linear-gradient(#000, #000)", "-webkit-mask-image:linear-gradient(to bottom, rgba(0,0,0,1), rgb(0 0 0 / 100%))",
+    "mask-image:linear-gradient(black, white)", "mask:linear-gradient(#000000ff, #000f)", "mask-image:none, none",
+    "mask-image:radial-gradient(circle at 50% 50%, #fff 0, #fff 100%)", "mask-image:linear-gradient(180deg, #000 0%, 50%, #000 100%)",
+    "mask-size:initial", "mask-repeat:unset",
+    "content-visibility:visible", "content-visibility:initial", "content-visibility:unset", "content-visibility:var(--undef, visible)",
+    "content-visibility:var(--ok, visible)", "content-visibility:var(--ok)", "content-visibility:var(--undef, var(--ok, visible))",
+    "visibility:visible", "visibility:var(--v, visible)", "visibility:var(--ok, visible)",
   ];
   for (const decls of clean) {
-    assert.deepEqual(hidingViolations(decls), [], `guard must pass for { ${decls} }`);
+    assert.deepEqual(hidingViolations(decls, TEST_DEFS), [], `guard must pass for { ${decls} }`);
   }
 });
 

@@ -86,6 +86,17 @@ async function computedState(page, id) {
       const s = getComputedStyle(node);
       if (s.display === "none" || s.visibility === "hidden" || Number(s.opacity) === 0) ancestorsRendered = false;
     }
+    // Mask images and content-visibility on the opener or any ancestor can hide it without touching
+    // display/visibility/opacity. Anything but `none` / `visible` fails (computed values, so var()
+    // fallbacks are already resolved by the engine).
+    const maskedOrSkipped = [];
+    for (let node = el; node; node = node.parentElement) {
+      const s = getComputedStyle(node);
+      const maskImage = s.maskImage || s.webkitMaskImage || "none";
+      const label = node.id ? `#${node.id}` : node.tagName.toLowerCase();
+      if (maskImage !== "none") maskedOrSkipped.push(`${label} mask-image:${maskImage}`);
+      if (s.contentVisibility && s.contentVisibility !== "visible") maskedOrSkipped.push(`${label} content-visibility:${s.contentVisibility}`);
+    }
     return {
       exists: true,
       hiddenAttr: el.hidden,
@@ -93,6 +104,7 @@ async function computedState(page, id) {
       visibility: style.visibility,
       opacity: Number(style.opacity),
       ancestorsRendered,
+      maskedOrSkipped,
       width: rect.width,
       height: rect.height,
       left: rect.left,
@@ -147,7 +159,10 @@ for (const width of WIDTHS) {
           assert.ok(state.ancestorsRendered, "no ancestor may hide the opener");
           assert.ok(state.clientRects > 0 && state.width > 0 && state.height > 0, "opener must have a layout box");
           assert.ok(state.left >= 0 && state.right <= state.viewport + 0.5, "opener must sit inside the viewport horizontally");
+          assert.deepEqual(state.maskedOrSkipped, [], "no mask-image / content-visibility on the opener or its ancestors");
           assert.ok(state.height >= 36, `opener tap target must be >= 36px tall (got ${state.height})`);
+          // Width too: a rotated (edge-on) or squeezed opener can keep its height yet be untappable.
+          assert.ok(state.width >= 36, `opener tap target must be >= 36 CSS px wide (got ${state.width})`);
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "page must not scroll horizontally");
 
           // Real, actionability-checked click (visible, enabled, receives pointer events).
