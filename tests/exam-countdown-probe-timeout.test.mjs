@@ -1,7 +1,7 @@
 // Exam-schedule fetch probe must time out instead of hanging forever.
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import test from "node:test";
+import test, { mock } from "node:test";
 
 const require = createRequire(import.meta.url);
 const countdown = require("../general-psychology/chapter-1/exam-countdown.js");
@@ -96,5 +96,261 @@ test("hanging schedule fetch fails closed within the probe timeout", { timeout: 
     globalThis.document = originalDocument;
     globalThis.window = originalWindow;
     globalThis.fetch = originalFetch;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Fail-closed / retry / whole-operation deadline coverage (PR #6 fix-forward).
+// ---------------------------------------------------------------------------
+
+// Captured before any mock.timers.enable() so the watchdog below stays real.
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+const never = () => new Promise(() => {});
+const abortError = () => Object.assign(new Error("aborted"), { name: "AbortError" });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const flush = async () => {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+};
+
+function validSchedule() {
+  const date = new Date(Date.now() + 10 * 86_400_000).toISOString().slice(0, 10);
+  return { timeZone: "UTC", calendar: null, exams: [{ id: "exam-2", label: "Exam 2", date }] };
+}
+
+// Fetch that settles only when the supplied signal aborts (a well-behaved hang).
+function hangUntilAborted(_url, options = {}) {
+  return new Promise((_resolve, reject) => {
+    const signal = options.signal;
+    if (!signal) return;
+    if (signal.aborted) return reject(abortError());
+    signal.addEventListener("abort", () => reject(abortError()), { once: true });
+  });
+}
+
+async function withBrowser(fetchImpl, body, { noAbort = false, noAbortSignalTimeout = false } = {}) {
+  const mount = new FakeElement();
+  const browser = fakeBrowser(mount);
+  const saved = {
+    document: globalThis.document,
+    window: globalThis.window,
+    fetch: globalThis.fetch,
+    AbortController: globalThis.AbortController,
+    signalTimeout: AbortSignal.timeout,
+  };
+  globalThis.document = browser.document;
+  globalThis.window = browser.window;
+  globalThis.fetch = fetchImpl;
+  if (noAbort) globalThis.AbortController = undefined;
+  if (noAbort || noAbortSignalTimeout) AbortSignal.timeout = undefined;
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  let watchdog;
+  try {
+    // A defective (hanging) probe must fail this test AND still restore globals.
+    await Promise.race([
+      body({ mount, unhandled }),
+      new Promise((_resolve, reject) => {
+        watchdog = realSetTimeout(() => reject(new Error("probe hung: no deadline enforced")), 2_500);
+      }),
+    ]);
+  } finally {
+    realClearTimeout(watchdog);
+    process.off("unhandledRejection", onUnhandled);
+    globalThis.document = saved.document;
+    globalThis.window = saved.window;
+    globalThis.fetch = saved.fetch;
+    globalThis.AbortController = saved.AbortController;
+    AbortSignal.timeout = saved.signalTimeout;
+  }
+}
+
+test("slow-drip body (headers arrive, body never finishes) fails closed within the deadline", { timeout: 3_000 }, async () => {
+  await withBrowser(
+    // Ignores the signal on purpose: only an overall deadline can save us.
+    async () => ({ ok: true, json: never }),
+    async ({ mount, unhandled }) => {
+      const controller = countdown.init({ probeTimeoutMs: 120 });
+      const started = Date.now();
+      await controller.refresh();
+      assert.ok(Date.now() - started < 1_500, "body read must be bounded by the same deadline");
+      assert.equal(mount.hidden, true);
+      controller.stop();
+      await sleep(50);
+      assert.deepEqual(unhandled, []);
+    },
+  );
+});
+
+test("no AbortController/AbortSignal.timeout: probeSignal is undefined but the probe is still bounded", { timeout: 3_000 }, async () => {
+  await withBrowser(
+    (_url, options = {}) => {
+      assert.equal(options.signal, undefined, "environment has no abort support");
+      return never();
+    },
+    async ({ mount }) => {
+      assert.equal(countdown.probeSignal(100), undefined);
+      const controller = countdown.init({ probeTimeoutMs: 120 });
+      const started = Date.now();
+      await controller.refresh();
+      assert.ok(Date.now() - started < 1_500, "Promise.race deadline must bound the probe");
+      assert.equal(mount.hidden, true);
+      controller.stop();
+    },
+    { noAbort: true },
+  );
+});
+
+test("failure path renders fail-closed and raises no unhandled rejection (late rejections included)", { timeout: 4_000 }, async () => {
+  await withBrowser(
+    // Rejects LONG after the deadline: must not surface as an unhandled rejection.
+    () => new Promise((_resolve, reject) => setTimeout(() => reject(new Error("late network failure")), 300)),
+    async ({ mount, unhandled }) => {
+      mount.hidden = false; // prove it is actively hidden, not just never shown
+      const controller = countdown.init({ probeTimeoutMs: 80 });
+      await controller.refresh();
+      assert.equal(mount.hidden, true);
+      assert.deepEqual(mount.children, []);
+      assert.equal("signature" in mount.dataset, false);
+      await sleep(500);
+      controller.stop();
+      assert.deepEqual(unhandled, [], "no unhandled rejection from timed-out or late-failing probes");
+    },
+  );
+});
+
+test("failure after a successful render clears the stale countdown (fail closed)", { timeout: 3_000 }, async () => {
+  let calls = 0;
+  await withBrowser(
+    async () => {
+      calls += 1;
+      if (calls === 1) return { ok: true, json: async () => validSchedule() };
+      return { ok: false, status: 503, json: async () => ({}) };
+    },
+    async ({ mount }) => {
+      const controller = countdown.init({ probeTimeoutMs: 120 });
+      await sleep(30);
+      assert.equal(mount.hidden, false, "first probe renders");
+      await controller.refresh();
+      assert.equal(mount.hidden, true, "failing probe must hide the previously rendered countdown");
+      assert.deepEqual(mount.children, []);
+      controller.stop();
+    },
+  );
+});
+
+test("failure then success: aborted probe hides, next probe recovers and renders", { timeout: 4_000 }, async () => {
+  let calls = 0;
+  await withBrowser(
+    (url, options) => {
+      calls += 1;
+      if (calls === 1) return hangUntilAborted(url, options); // init() probe: aborts at deadline
+      return Promise.resolve({ ok: true, json: async () => validSchedule() });
+    },
+    async ({ mount, unhandled }) => {
+      const controller = countdown.init({ probeTimeoutMs: 100 });
+      await sleep(400); // let the first probe hit its deadline and fail
+      assert.equal(calls, 1);
+      assert.equal(mount.hidden, true, "failed probe leaves the countdown hidden");
+      await controller.refresh(); // retry
+      assert.equal(calls, 2);
+      assert.equal(mount.hidden, false, "retry must render the countdown");
+      assert.ok(mount.children.length > 0, "retry must populate the mount");
+      assert.match(mount.attributes["aria-label"], /Exam 2/);
+      assert.equal(mount.dataset.signature.includes("weekday"), true);
+      controller.stop();
+      assert.deepEqual(unhandled, []);
+    },
+  );
+});
+
+test("fake timers: hanging fetch in a no-AbortController runtime fails closed at exactly the 5s default", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await withBrowser(
+      () => never(),
+      async ({ mount }) => {
+        mount.hidden = false;
+        const controller = countdown.init();
+        let settled = false;
+        const pending = controller.refresh().then(() => { settled = true; });
+        mock.timers.tick(countdown.DEFAULT_PROBE_TIMEOUT_MS - 1);
+        await flush();
+        assert.equal(settled, false, "must still be pending just before the deadline");
+        mock.timers.tick(1);
+        await flush();
+        assert.equal(settled, true, "must settle at the 5000ms deadline");
+        await pending;
+        assert.equal(mount.hidden, true);
+        controller.stop();
+      },
+      { noAbort: true },
+    );
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("fake timers: slow body is cut off at the 5s default even when headers arrived", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await withBrowser(
+      async () => ({ ok: true, json: never }),
+      async ({ mount }) => {
+        mount.hidden = false;
+        const controller = countdown.init();
+        let settled = false;
+        const pending = controller.refresh().then(() => { settled = true; });
+        await flush();
+        assert.equal(settled, false, "body still draining");
+        mock.timers.tick(countdown.DEFAULT_PROBE_TIMEOUT_MS);
+        await flush();
+        assert.equal(settled, true);
+        await pending;
+        assert.equal(mount.hidden, true);
+        controller.stop();
+      },
+    );
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("fake timers: probeSignal fallback (no AbortSignal.timeout) aborts at the bound", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const saved = AbortSignal.timeout;
+  AbortSignal.timeout = undefined;
+  try {
+    const signal = countdown.probeSignal(5_000);
+    assert.ok(signal, "AbortController fallback must supply a signal");
+    mock.timers.tick(4_999);
+    assert.equal(signal.aborted, false);
+    mock.timers.tick(1);
+    assert.equal(signal.aborted, true);
+  } finally {
+    AbortSignal.timeout = saved;
+    mock.timers.reset();
+  }
+});
+
+test("successful probe clears its deadline timer (no leaked timeout)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await withBrowser(
+      async () => ({ ok: true, json: async () => validSchedule() }),
+      async ({ mount }) => {
+        const controller = countdown.init();
+        await controller.refresh();
+        assert.equal(mount.hidden, false);
+        // Ticking past the deadline must not hide the rendered countdown.
+        mock.timers.tick(countdown.DEFAULT_PROBE_TIMEOUT_MS * 2);
+        await flush();
+        assert.equal(mount.hidden, false);
+        controller.stop();
+      },
+    );
+  } finally {
+    mock.timers.reset();
   }
 });

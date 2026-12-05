@@ -237,6 +237,28 @@
     return controller.signal;
   }
 
+  // One deadline for the whole probe (headers AND body). The abort signal
+  // cancels the network where supported; the timer race is the guarantee when
+  // a slow-drip body or a runtime without AbortSignal/AbortController would
+  // otherwise leave the probe pending.
+  function boundedProbe(task, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("schedule probe timed out")), timeoutMs);
+      let pending;
+      try {
+        pending = Promise.resolve(task(probeSignal(timeoutMs)));
+      } catch (error) {
+        clearTimeout(timer);
+        reject(error);
+        return;
+      }
+      pending.then(
+        (value) => { clearTimeout(timer); resolve(value); },
+        (error) => { clearTimeout(timer); reject(error); },
+      );
+    });
+  }
+
   function init(options = {}) {
     if (typeof document === "undefined" || typeof fetch !== "function") return null;
     const mount = document.getElementById(options.mountId || "examCountdown");
@@ -250,13 +272,16 @@
     async function refresh() {
       if (stopped) return;
       try {
-        const response = await fetch(scheduleUrl, {
-          cache: "no-cache",
-          credentials: "same-origin",
-          signal: probeSignal(probeTimeoutMs),
-        });
-        if (!response.ok) throw new Error(`schedule HTTP ${response.status}`);
-        renderCountdown(mount, deriveCountdown(await response.json(), new Date()));
+        const config = await boundedProbe(async (signal) => {
+          const response = await fetch(scheduleUrl, {
+            cache: "no-cache",
+            credentials: "same-origin",
+            signal,
+          });
+          if (!response.ok) throw new Error(`schedule HTTP ${response.status}`);
+          return response.json();
+        }, probeTimeoutMs);
+        renderCountdown(mount, deriveCountdown(config, new Date()));
       } catch (_error) {
         renderCountdown(mount, null);
       }
@@ -297,5 +322,6 @@
     init,
     DEFAULT_PROBE_TIMEOUT_MS,
     probeSignal,
+    boundedProbe,
   };
 });
