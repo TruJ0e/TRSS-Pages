@@ -1,0 +1,122 @@
+// Mutation probes for the rendered guard (PR #7 fix-forward 8, FF8-1..6): inject hostile/benign CSS into the real
+// chapter-1 page at a phone width and assert renderedViolations() rejects the hiding mutations and accepts the
+// provably harmless ones (content-visibility:auto, an intact opener).
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { CHAPTER_URL, loadPlaywright, startServer } from "./lib/browser-harness.mjs";
+import { KNOWN_CSS_PROPERTIES } from "./lib/known-css-properties.mjs";
+import { collectState, renderedViolations } from "./lib/rendered-guard.mjs";
+
+let browser;
+let server;
+let baseUrl;
+
+test.before(async () => {
+  const playwright = loadPlaywright();
+  server = await startServer();
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+  browser = await playwright.chromium.launch({ headless: true });
+});
+
+test.after(async () => {
+  if (browser) await browser.close();
+  if (server) await new Promise((resolve) => server.close(resolve));
+});
+
+const LANDING = { query: "", id: "cramOpenBtn", opens: "#cramView" };
+const STUDY = { query: "?mode=flashcards", id: "fsrOpenStudyBtn", opens: "#fsrView:not([hidden])" };
+
+async function withMutation(view, css, fn) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 800 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+  try {
+    const page = await context.newPage();
+    page.setDefaultTimeout(120_000); // shared machines can be slow on a cold Chromium start
+    await page.goto(`${baseUrl}${CHAPTER_URL}${view.query}`, { waitUntil: "load" });
+    await page.waitForSelector(`#${view.id}`, { state: "attached" });
+    if (css) await page.addStyleTag({ content: css });
+    return await fn(page);
+  } finally {
+    await context.close();
+  }
+}
+
+const probeState = (view, css) => withMutation(view, css, (page) => collectState(page, view.id));
+
+// Mutations the rendered guard must reject. `why` names the FF8 finding.
+const REJECTED = [
+  // FF8-1: vertical displacement (opener alone, via position, via translate property, and via an ancestor).
+  { why: "FF8-1 translateY(10000px)", view: LANDING, css: "#cramOpenBtn{transform:translateY(10000px)!important}" },
+  { why: "FF8-1 translateY(-10000px)", view: LANDING, css: "#cramOpenBtn{transform:translateY(-10000px)!important}" },
+  { why: "FF8-1 translate property", view: LANDING, css: "#cramOpenBtn{translate:0 10000px!important}" },
+  { why: "FF8-1 relative top", view: LANDING, css: "#cramOpenBtn{position:relative!important;top:10000px!important}" },
+  { why: "FF8-1 ancestor translateY", view: LANDING, css: ":has(> #cramOpenBtn){transform:translateY(10000px)!important}" },
+  { why: "FF8-1 study ancestor translateY", view: STUDY, css: ".workspace-actions:has(> #fsrOpenStudyBtn){transform:translateY(10000px)!important}" },
+  // FF8-2: unresolved url() filter on the opener or an ancestor.
+  { why: "FF8-2 filter url(#hide)", view: LANDING, css: "#cramOpenBtn{filter:url(#hide)!important}" },
+  { why: "FF8-2 ancestor filter url(#hide)", view: LANDING, css: ":has(> #cramOpenBtn){filter:url(#hide)!important}" },
+  // FF8-3 counter-case: content-visibility:hidden is still rejected.
+  { why: "FF8-3 content-visibility:hidden", view: LANDING, css: ":has(> #cramOpenBtn){content-visibility:hidden!important}" },
+  // FF8-4: an escaped ordinary property is decoded by the browser, so the rendered guard sees the real effect.
+  { why: "FF8-4 escaped opacity", view: LANDING, css: "#cramOpenBtn{opacit\\79:0.3!important}" },
+  // FF8-5: matrix3d whose 4x4 determinant is 0 although its 2x2 submatrix is not.
+  { why: "FF8-5 matrix3d det 0 (m33=0)", view: LANDING, css: "#cramOpenBtn{transform:matrix3d(1,0,0,0,0,1,0,0,0,0,0,0,0,0,0,1)!important}" },
+  { why: "FF8-5 matrix3d det 0 (m44=0)", view: LANDING, css: "#cramOpenBtn{transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0)!important}" },
+  { why: "FF8-5 ancestor matrix3d det 0", view: LANDING, css: ":has(> #cramOpenBtn){transform:matrix3d(1,0,0,0,0,1,0,0,0,0,0,0,0,0,0,1)!important}" },
+  // FF8-6: faint-but-nonzero ancestor opacity (the old check only rejected exactly 0).
+  { why: "FF8-6 ancestor opacity .001 via :has(.nav-buttons)", view: STUDY, css: ".workspace-actions:has(.nav-buttons){opacity:0.001!important}" },
+  { why: "FF8-6 ancestor opacity .5", view: LANDING, css: ":has(> #cramOpenBtn){opacity:0.5!important}" },
+  { why: "FF8-6 stacked ancestor opacity .9 * .9", view: LANDING, css: ":has(> #cramOpenBtn){opacity:0.9!important} .app-body{opacity:0.9!important}" },
+  { why: "FF8-6 opener opacity .001", view: LANDING, css: "#cramOpenBtn{opacity:0.001!important}" },
+];
+
+for (const mutation of REJECTED) {
+  test(`rendered guard rejects: ${mutation.why}`, { timeout: 180_000 }, async () => {
+    const state = await probeState(mutation.view, mutation.css);
+    assert.ok(renderedViolations(state).length > 0, `rendered guard must reject { ${mutation.css} }`);
+  });
+}
+
+test("rendered guard accepts the untouched openers (landing and study)", { timeout: 180_000 }, async () => {
+  for (const view of [LANDING, STUDY]) {
+    const state = await probeState(view, "");
+    assert.deepEqual(renderedViolations(state), [], `#${view.id} baseline`);
+  }
+});
+
+// FF8-3: content-visibility:auto on the opener or ancestors only skips off-screen content; an on-screen opener is
+// reachable and a real click activates it, so the rendered guard must permit it.
+for (const css of [
+  ":has(> #cramOpenBtn){content-visibility:auto!important}",
+  "html,body,#cramOpenBtn{content-visibility:auto!important}",
+]) {
+  test(`rendered guard permits content-visibility:auto when reachable and activatable { ${css} }`, { timeout: 180_000 }, async () => {
+    const outcome = await withMutation(LANDING, css, async (page) => {
+      const state = await collectState(page, LANDING.id);
+      await page.click(`#${LANDING.id}`, { timeout: 20_000 });
+      await page.waitForSelector(LANDING.opens, { state: "visible", timeout: 20_000 });
+      return state;
+    });
+    assert.deepEqual(renderedViolations(outcome), []);
+  });
+}
+
+// FF8-4: escape decoding in the static guard must agree with the browser.
+test("FF8-4 browser agrees that escaped ordinary properties decode (col\\6fr -> color, backgroun\\64 -> background)", { timeout: 180_000 }, async () => {
+  const computed = await withMutation(LANDING, "#cramOpenBtn{col\\6fr:rgb(1, 2, 3)!important;backgroun\\64-color:rgb(4, 5, 6)!important}", (page) =>
+    page.evaluate(() => {
+      const s = getComputedStyle(document.getElementById("cramOpenBtn"));
+      return { color: s.color, background: s.backgroundColor };
+    }));
+  assert.equal(computed.color, "rgb(1, 2, 3)");
+  assert.equal(computed.background, "rgb(4, 5, 6)");
+});
+
+test("FF8-4 every KNOWN_CSS_PROPERTIES entry is a real browser property", { timeout: 180_000 }, async () => {
+  const unknown = await withMutation(LANDING, "", (page) =>
+    page.evaluate((names) => names.filter((n) => !CSS.supports(n, "initial")), [...KNOWN_CSS_PROPERTIES]));
+  assert.deepEqual(unknown, []);
+  for (const required of ["color", "background", "opacity", "filter", "transform", "-webkit-filter", "-webkit-transform", "-webkit-mask-image", "mask-image", "content-visibility", "clip-path", "translate", "top", "inset"]) {
+    assert.ok(KNOWN_CSS_PROPERTIES.has(required), `${required} must be a known property`);
+  }
+});
