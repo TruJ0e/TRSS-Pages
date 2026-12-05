@@ -849,3 +849,453 @@ test("ff7 D6: openerRules exempts only rules whose subject is the hidden control
   // Real mobile CSS: the actual opener rules are still found and clean.
   assert.ok(openerRules(mobileBlock(css)).length >= 3);
 });
+
+// ---------------------------------------------------------------------------
+// PR #6 fix-forward 8 (seat3 D5, composed transforms): fail-first regression tests.
+// ---------------------------------------------------------------------------
+
+// 732d61f judged every transform declaration per rule body. The opener's real transform is the composition of
+// every cascade-matched rule on the opener AND on each of its ancestors (a parent's transform carries the child
+// with it), and rotation/scale about a non-centre transform-origin also displaces what it transforms.
+//
+// Model (all of it fails closed):
+//  * the page is parsed into a small DOM; every opener (data-cram-open / data-fsr-open, the opener ids/classes)
+//    gets its ancestor chain;
+//  * every rule of the stylesheet(s) (media wrappers ignored => superset) plus <style> blocks, inline style attributes
+//    and @keyframes frames used by a matching animation contribute candidate values per element and per property
+//    (translate / rotate / scale / transform / transform-origin);
+//  * a selector is assumed to match unless it provably cannot (state/structural pseudo-classes, :has/:not/:is, sibling
+//    combinators we cannot see through...); the cascade winner is unknown, so every candidate (and "absent") is tried;
+//  * for each candidate state per element: linear part L and translation t; the displacement it causes is bounded by
+//    |(L-I)(centre-origin)+t| for the element's box centre (rotation/scale about a non-centre origin swings the box,
+//    and everything inside it, away), maximised over assumed phone box extremes. Rotation/scale about a centred origin
+//    keeps the box centre fixed; its effect on the linear part is covered by the singular-value rule below;
+//  * across the chain: linear parts are multiplied (min singular value must stay >= MIN_EFFECTIVE_SCALE) and bounds
+//    are summed outer->inner, each inner bound magnified by the largest singular value of its outer elements
+//    (total must stay <= MAX_TRANSLATE_PX).
+const COMPOSED_BOX = { opener: { w: 320, h: 120 }, ancestor: { w: 320, h: 700 } }; // phone: width <= 320px viewport
+const COMPOSED_STATE_CAP = 5000;
+const COMPOSED_GROUP_OF = {
+  translate: "translate", rotate: "rotate", scale: "scale", transform: "transform", "-webkit-transform": "transform",
+  "transform-origin": "origin", "-webkit-transform-origin": "origin",
+};
+const COMPOSED_ORDER = ["translate", "rotate", "scale", "transform"]; // CSS composition order
+const COMPOSED_OPENER_ID = /^(?:fsrOpenBtn|fsrOpenStudyBtn|cramOpenBtn|cramOpenStudyBtn)$/;
+const COMPOSED_OPENER_CLASS = /^(?:fsr-open-study|cram-open-study|fsr-open-btn|cram-open-btn)$/;
+const HTML_VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
+
+// Small tolerant HTML reader: elements with parent/children, attributes, plus <style> text.
+function parseHtmlPage(source) {
+  const root = { tag: "#root", attrs: {}, classes: [], id: "", parent: null, children: [] };
+  const all = [];
+  const styles = [];
+  let current = root;
+  const tagRe = /<!--[\s\S]*?-->|<(\/?)([a-zA-Z][\w:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
+  for (let m = tagRe.exec(source); m; m = tagRe.exec(source)) {
+    if (m[0].startsWith("<!--")) continue;
+    const tag = m[2].toLowerCase();
+    if (m[1] === "/") {
+      let open = current;
+      while (open && open.tag !== tag) open = open.parent;
+      if (open && open !== root) current = open.parent;
+      continue;
+    }
+    const attrs = {};
+    for (const a of m[3].matchAll(/([^\s=/>"']+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) {
+      attrs[a[1].toLowerCase()] = a[2] ?? a[3] ?? a[4] ?? "";
+    }
+    const node = { tag, attrs, id: attrs.id || "", classes: (attrs.class || "").split(/\s+/).filter(Boolean), parent: current, children: [] };
+    current.children.push(node);
+    all.push(node);
+    if (tag === "script" || tag === "style") {
+      const close = source.toLowerCase().indexOf(`</${tag}`, tagRe.lastIndex);
+      if (tag === "style") styles.push(source.slice(tagRe.lastIndex, close < 0 ? source.length : close));
+      tagRe.lastIndex = close < 0 ? source.length : source.indexOf(">", close) + 1;
+      continue;
+    }
+    if (!HTML_VOID.has(tag) && !/\/\s*$/.test(m[3])) current = node;
+  }
+  return { root, all, styles };
+}
+
+// "a > b + c:hover" -> [{ comb: null, text: "a" }, { comb: ">", text: "b" }, { comb: "+", text: "c:hover" }].
+function splitComplexSelector(selector) {
+  const parts = [];
+  let currentText = "";
+  let depth = 0;
+  let nextComb = null;
+  const push = () => {
+    if (!currentText) return;
+    parts.push({ comb: parts.length ? nextComb || " " : null, text: currentText });
+    currentText = "";
+    nextComb = null;
+  };
+  for (const ch of selector.trim()) {
+    if (ch === "(" || ch === "[") depth += 1;
+    else if (ch === ")" || ch === "]") depth -= 1;
+    if (depth === 0 && /\s/.test(ch)) push();
+    else if (depth === 0 && (ch === ">" || ch === "+" || ch === "~")) {
+      push();
+      nextComb = ch;
+    } else currentText += ch;
+  }
+  push();
+  return parts;
+}
+
+function parseCompoundSelector(text) {
+  const compound = { tag: null, ids: [], classes: [], attrs: [], pseudos: [], pseudoElement: false, unsupported: false };
+  const ident = /^[^\s.#:[\]()>+~,*]+/;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    const rest = text.slice(i + 1);
+    if (ch === "*") {
+      i += 1;
+    } else if (ch === "#" || ch === ".") {
+      const name = ident.exec(rest);
+      if (!name) return { ...compound, unsupported: true };
+      (ch === "#" ? compound.ids : compound.classes).push(name[0]);
+      i += 1 + name[0].length;
+    } else if (ch === "[") {
+      const end = text.indexOf("]", i);
+      const attr = end < 0 ? null : /^\s*([^\s~|^$*=\]]+)\s*(?:([~|^$*]?=)\s*("[^"]*"|'[^']*'|[^\s\]]+)(?:\s+[iIsS])?)?\s*$/.exec(text.slice(i + 1, end));
+      if (!attr) return { ...compound, unsupported: true };
+      compound.attrs.push({ name: attr[1].toLowerCase(), op: attr[2] || null, value: attr[3] === undefined ? null : attr[3].replace(/^["']|["']$/g, "") });
+      i = end + 1;
+    } else if (ch === ":") {
+      const isElement = text[i + 1] === ":";
+      const name = ident.exec(text.slice(i + (isElement ? 2 : 1)));
+      if (!name) return { ...compound, unsupported: true };
+      i += (isElement ? 2 : 1) + name[0].length;
+      if (text[i] === "(") {
+        let depth = 0;
+        let j = i;
+        for (; j < text.length; j += 1) {
+          if (text[j] === "(") depth += 1;
+          else if (text[j] === ")" && --depth === 0) break;
+        }
+        if (j >= text.length) return { ...compound, unsupported: true };
+        i = j + 1;
+      }
+      const lower = name[0].toLowerCase();
+      if (isElement || ["before", "after", "first-line", "first-letter"].includes(lower)) compound.pseudoElement = true;
+      else compound.pseudos.push(lower);
+    } else {
+      const name = ident.exec(text.slice(i));
+      if (!name) return { ...compound, unsupported: true };
+      compound.tag = name[0].toLowerCase();
+      i += name[0].length;
+    }
+  }
+  return compound;
+}
+
+// true = the compound may match the node (state / structural pseudo-classes are assumed to match).
+function compoundMayMatch(compound, node) {
+  if (compound.unsupported) return true;
+  if (compound.pseudoElement) return false; // styles a pseudo-element, not the opener or its ancestors
+  if (compound.tag && compound.tag !== node.tag) return false;
+  if (!compound.ids.every((id) => id === node.id)) return false;
+  if (!compound.classes.every((name) => node.classes.includes(name))) return false;
+  for (const attr of compound.attrs) {
+    if (!(attr.name in node.attrs)) return false;
+    if (attr.op === "=" && node.attrs[attr.name] !== attr.value) return false;
+  }
+  return !compound.pseudos.includes("root") || node.tag === "html";
+}
+
+function selectorMayMatch(selector, node) {
+  const parts = splitComplexSelector(selector).map((part) => ({ comb: part.comb, compound: parseCompoundSelector(part.text) }));
+  if (parts.length === 0) return false;
+  const matchFrom = (index, element) => {
+    if (!compoundMayMatch(parts[index].compound, element)) return false;
+    if (index === 0) return true;
+    const siblings = element.parent ? element.parent.children : [];
+    switch (parts[index].comb) {
+      case ">": return element.parent !== null && element.parent.tag !== "#root" && matchFrom(index - 1, element.parent);
+      case "+": return siblings.indexOf(element) > 0 && matchFrom(index - 1, siblings[siblings.indexOf(element) - 1]);
+      case "~": return siblings.slice(0, siblings.indexOf(element)).some((sibling) => matchFrom(index - 1, sibling));
+      default:
+        for (let up = element.parent; up && up.tag !== "#root"; up = up.parent) if (matchFrom(index - 1, up)) return true;
+        return false;
+    }
+  };
+  return (parts.length > 0 && matchFrom(parts.length - 1, node));
+}
+
+// @keyframes name -> every transform-family declaration in any frame.
+function collectKeyframes(cssText) {
+  const frames = new Map();
+  const text = decodeCssEscapes(cssText.replace(/\/\*[\s\S]*?\*\//g, ""));
+  for (const m of text.matchAll(/@(?:-[a-z]+-)?keyframes\s+([^\s{]+)\s*\{/gi)) {
+    let depth = 1;
+    let end = m.index + m[0].length;
+    for (; end < text.length && depth > 0; end += 1) depth += text[end] === "{" ? 1 : text[end] === "}" ? -1 : 0;
+    const decls = parseRules(text.slice(m.index + m[0].length, end - 1)).flatMap((rule) => declarationList(rule.body)).filter((d) => d.prop in COMPOSED_GROUP_OF);
+    frames.set(m[1].toLowerCase(), [...(frames.get(m[1].toLowerCase()) || []), ...decls]);
+  }
+  return frames;
+}
+
+// transform-origin value -> (w, h) => { x, y } in box coordinates, or null when unprovable (var(), calc(), bad keywords).
+function parseTransformOrigin(value) {
+  if (["initial", "unset"].includes(value)) return () => ({ x: 0, y: 0, centre: true });
+  const terms = readTerms(value);
+  if (terms === null || terms.length < 1 || terms.length > 3 || terms.some((term) => term.args !== null)) return null;
+  const tokens = terms.map((term) => term.text);
+  if (tokens.length === 3 && lengthPx(tokens[2]) === null) return null;
+  const axisOf = { left: "x", right: "x", top: "y", bottom: "y" };
+  const keywordFrac = { left: 0, top: 0, center: 0.5, right: 1, bottom: 1 };
+  let [first, second] = tokens;
+  second = second === undefined ? "center" : second;
+  if (axisOf[first] === "y" || axisOf[second] === "x") [first, second] = [second, first]; // "top left" / "bottom 50%"
+  if (axisOf[first] === "y" || axisOf[second] === "x") return null; // "left left", "top top"
+  const axisValue = (token, size) => {
+    if (token in keywordFrac) return keywordFrac[token] * size;
+    const parsed = parseNumeric(token);
+    if (parsed !== null && parsed.unit === "%" && Number.isFinite(parsed.n)) return (parsed.n / 100) * size;
+    return lengthPx(token) ?? NaN;
+  };
+  if (Number.isNaN(axisValue(first, 1)) || Number.isNaN(axisValue(second, 1))) return null;
+  return (w, h) => ({ x: axisValue(first, w), y: axisValue(second, h) });
+}
+
+const singularMax = (m) => {
+  const det = m.a * m.d - m.b * m.c;
+  const sum = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d;
+  return Math.sqrt((sum + Math.sqrt(Math.max(0, sum * sum - 4 * det * det))) / 2);
+};
+const isIdentityLinear = (m) => ["a", "d"].every((k) => Math.abs(m[k] - 1) < 1e-12) && ["b", "c"].every((k) => Math.abs(m[k]) < 1e-12);
+
+// Candidate declarations per group for one element: Map(group -> Map("prop:value" -> { prop, value })).
+function elementCandidates(node, rules, keyframes, problems) {
+  const groups = new Map(COMPOSED_ORDER.concat("origin").map((group) => [group, new Map()]));
+  const animationNames = new Set();
+  const consider = (decls) => {
+    for (const { prop, value } of decls) {
+      const group = COMPOSED_GROUP_OF[prop];
+      if (group) groups.get(group).set(`${prop}:${value}`, { prop, value });
+      if (prop === "animation" || prop === "animation-name" || prop === "-webkit-animation" || prop === "-webkit-animation-name") {
+        if (/var\(/.test(value)) problems.add(`${prop}:${value} on ${describeNode(node)} cannot be resolved (var()), so its keyframe transforms are unprovable`);
+        for (const token of value.split(/[^\w-]+/)) if (token) animationNames.add(token);
+      }
+      if ((prop === "perspective" || prop === "-webkit-perspective") && node.isAncestor && !["none", "initial", "unset"].includes(value)) {
+        problems.add(`${prop}:${value} on ancestor ${describeNode(node)} changes how 3D transforms project the opener (unprovable)`);
+      }
+    }
+  };
+  for (const rule of rules) if (rule.selectors.some((selector) => selectorMayMatch(selector, node))) consider(declarationList(rule.body));
+  if (node.attrs.style) consider(declarationList(node.attrs.style));
+  for (const name of animationNames) consider(keyframes.get(name.toLowerCase()) || []);
+  return groups;
+}
+
+const describeNode = (node) => `${node.tag}${node.id ? `#${node.id}` : ""}${node.classes.map((name) => `.${name}`).join("")}`;
+
+// Every state one element can be in: { L, t, bound, sigma, label }.
+function elementStates(node, role, groups, problems) {
+  const options = [];
+  for (const group of COMPOSED_ORDER) {
+    const kept = [null];
+    for (const candidate of groups.get(group).values()) {
+      const result = transformAffine(candidate.prop, candidate.value);
+      if (result.problem) problems.add(`${describeNode(node)}: ${result.problem}`);
+      else kept.push({ ...candidate, matrix: result.matrix });
+    }
+    options.push(kept);
+  }
+  const origins = [null];
+  for (const candidate of groups.get("origin").values()) origins.push({ ...candidate, fn: parseTransformOrigin(candidate.value) });
+  const combos = options.reduce((n, list) => n * list.length, origins.length);
+  if (combos > COMPOSED_STATE_CAP) {
+    problems.add(`${describeNode(node)}: ${combos} cascade candidates is too many to prove composition (fail closed)`);
+    return [];
+  }
+  const box = COMPOSED_BOX[role];
+  const states = new Map();
+  const pick = (index, chosen) => {
+    if (index < options.length) {
+      for (const option of options[index]) pick(index + 1, option ? [...chosen, option] : chosen);
+      return;
+    }
+    for (const origin of origins) {
+      const m = chosen.reduce((acc, entry) => multiplyAffine(acc, entry.matrix), IDENTITY);
+      let bound;
+      if (isIdentityLinear(m)) bound = Math.hypot(m.e, m.f); // origin is irrelevant for a pure translation
+      else {
+        const originFn = origin === null ? () => ({ centre: true }) : origin.fn;
+        if (originFn === null) {
+          problems.add(`${describeNode(node)}: transform-origin:${origin.value} cannot be proven while the transform rotates/scales (unprovable)`);
+          continue;
+        }
+        bound = 0;
+        for (const w of [0, box.w]) {
+          for (const h of [0, box.h]) {
+            const o = originFn(w, h).centre ? { x: w / 2, y: h / 2 } : originFn(w, h);
+            // Displacement of the box centre: (L - I)(centre - origin) + t. (A default centred origin gives 0.)
+            const dx = (m.a - 1) * (w / 2 - o.x) + m.c * (h / 2 - o.y) + m.e;
+            const dy = m.b * (w / 2 - o.x) + (m.d - 1) * (h / 2 - o.y) + m.f;
+            bound = Math.max(bound, Math.hypot(dx, dy));
+          }
+        }
+      }
+      const label = [...chosen, origin].filter(Boolean).map((entry) => `${entry.prop}:${entry.value}`).join("; ") || "(no transform)";
+      const key = [m.a, m.b, m.c, m.d, bound].map((v) => v.toFixed(6)).join("|");
+      if (!states.has(key)) states.set(key, { L: { a: m.a, b: m.b, c: m.c, d: m.d, e: 0, f: 0 }, bound, sigma: singularMax(m), label: `${describeNode(node)} { ${label} }` });
+    }
+  };
+  pick(0, []);
+  return [...states.values()];
+}
+
+// Judge the composed transform of every opener (outermost ancestor -> opener). Returns a list of violations.
+function composedTransformViolations({ html: htmlText, css: cssText, openers }) {
+  const page = parseHtmlPage(htmlText);
+  const sheet = [cssText, ...page.styles].join("\n");
+  const rules = parseRules(sheet.replace(/\/\*[\s\S]*?\*\//g, ""));
+  const keyframes = collectKeyframes(sheet);
+  const found = [];
+  const problems = new Set();
+  const targets = (openers || page.all.filter((node) => "data-cram-open" in node.attrs || "data-fsr-open" in node.attrs || COMPOSED_OPENER_ID.test(node.id) || node.classes.some((name) => COMPOSED_OPENER_CLASS.test(name))));
+  if (targets.length === 0) found.push("no opener elements found in the page (cannot prove reachability)");
+  for (const opener of targets) {
+    const chain = [];
+    for (let node = opener; node && node.tag !== "#root"; node = node.parent) chain.unshift(node);
+    for (const node of chain) node.isAncestor = node !== opener;
+    let partials = [{ L: IDENTITY, S: 1, sum: 0, labels: [] }];
+    for (const node of chain) {
+      const states = elementStates(node, node === opener ? "opener" : "ancestor", elementCandidates(node, rules, keyframes, problems), problems);
+      const next = new Map();
+      for (const partial of partials) {
+        for (const state of states) {
+          const L = multiplyAffine(partial.L, state.L);
+          const sum = partial.sum + partial.S * state.bound;
+          const entry = { L, S: partial.S * state.sigma, sum, labels: state.bound > 0 || !isIdentityLinear(state.L) ? [...partial.labels, state.label] : partial.labels };
+          const key = [L.a, L.b, L.c, L.d, entry.S, sum].map((v) => v.toFixed(6)).join("|");
+          if (!next.has(key)) next.set(key, entry);
+        }
+      }
+      if (next.size > COMPOSED_STATE_CAP) {
+        problems.add(`${describeNode(opener)}: composition has ${next.size} cascade combinations, too many to prove (fail closed)`);
+        partials = [...next.values()].slice(0, COMPOSED_STATE_CAP);
+      } else if (next.size > 0) partials = [...next.values()];
+    }
+    for (const partial of partials) {
+      const geometry = geometryViolation("composed linear part", { ...partial.L, e: 0, f: 0 });
+      if (geometry) found.push(`${describeNode(opener)}: ${geometry} via ${partial.labels.join(" -> ")}`);
+      if (!Number.isFinite(partial.sum) || partial.sum > MAX_TRANSLATE_PX + 1e-9) {
+        found.push(`${describeNode(opener)}: composed transforms displace the opener up to ${partial.sum}px (> ${MAX_TRANSLATE_PX}px) via ${partial.labels.join(" -> ")}`);
+      }
+    }
+  }
+  found.push(...problems);
+  return [...new Set(found)];
+}
+
+const FF8_HTML = [
+  '<html><body><main><div class="header-actions">',
+  '<button type="button" class="action-btn cram-open-study" id="cramOpenStudyBtn" data-cram-open>Cram Sheet</button>',
+  '<button id="shuffleBtn" class="action-btn">Shuffle</button><button id="resetBtn" class="action-btn ghost">Reset</button>',
+  "</div></main></body></html>",
+].join("");
+const ff8 = (cssText, htmlText = FF8_HTML) => composedTransformViolations({ html: htmlText, css: cssText });
+// Precondition for every composed case: no single rule body is a violation on its own (so only composition can catch it).
+const ff8EachRuleAloneClean = (cssText) => {
+  for (const rule of parseRules(cssText)) assert.deepEqual(hidingViolations(rule.body), [], `{ ${rule.body.trim()} } must be clean in isolation`);
+};
+const ff8Fails = (cssText, htmlText = FF8_HTML) => {
+  ff8EachRuleAloneClean(cssText);
+  assert.ok(ff8(cssText, htmlText).length > 0, `composed guard must fail for ${cssText}`);
+};
+const ff8Passes = (cssText, htmlText = FF8_HTML) => assert.deepEqual(ff8(cssText, htmlText), [], `composed guard must pass for ${cssText}`);
+
+test("ff8 D5: cross-rule composition (ancestor translate + opener transform) is judged as a sum", () => {
+  // The seat3 repro: 40px + 40px = 80px combined, each rule alone under the 64px limit.
+  ff8Fails(".header-actions{translate:40px 0} #cramOpenStudyBtn{transform:translateX(40px)}");
+  // Grandparent + parent, three different elements.
+  ff8Fails("body{transform:translateX(40px)} .header-actions{translate:30px}");
+  ff8Fails("main{translate:30px} .header-actions{transform:translateY(20px)} #cramOpenStudyBtn{translate:0 30px}");
+  // Same element, different properties, spread over two rules.
+  ff8Fails(".action-btn{translate:40px 0} #cramOpenStudyBtn{transform:translateX(40px)}");
+  ff8Fails(".header-actions{transform:translateX(40px)} .cram-open-study{translate:40px 0}");
+  // Descendant / child combinators, comma lists, media wrappers.
+  ff8Fails(".header-actions .cram-open-study{translate:40px} #cramOpenStudyBtn{transform:translateX(40px)}");
+  ff8Fails(".header-actions > button{translate:40px} .action-btn{transform:translateX(40px)}");
+  ff8Fails(".nope, .header-actions{translate:40px 0} #cramOpenStudyBtn{transform:translateX(40px)}");
+  ff8Fails("@media (max-width: 767px){.header-actions{translate:40px 0}} #cramOpenStudyBtn{transform:translateX(40px)}");
+  // State selectors and selectors we cannot evaluate are assumed to match (fail closed).
+  ff8Fails(".header-actions:hover{translate:40px 0} #cramOpenStudyBtn{transform:translateX(40px)}");
+  ff8Fails(".header-actions:has(.cram-open-study){translate:40px 0} #cramOpenStudyBtn{transform:translateX(40px)}");
+  ff8Fails(".header-actions:not(.zzz){translate:40px 0} #cramOpenStudyBtn:focus-visible{transform:translateX(40px)}");
+  // Ancestor scale multiplies the opener's own translation (2 * 40px = 80px).
+  ff8Fails(".header-actions{scale:2} #cramOpenStudyBtn{transform:translateX(40px)}");
+  // Scales multiply across elements: 0.6 * 0.6 = 0.36 < 0.5.
+  ff8Fails(".header-actions{scale:0.6} #cramOpenStudyBtn{transform:scale(0.6)}");
+  ff8Fails("main{scale:0.6} .header-actions{transform:scale(0.8)} .cram-open-study{scale:0.9}"); // 0.432
+  // Inline style attributes and <style> blocks in the page take part in the cascade too.
+  ff8Fails("#cramOpenStudyBtn{transform:translateX(40px)}", FF8_HTML.replace('<div class="header-actions">', '<div class="header-actions" style="translate:40px 0">'));
+  ff8Fails("", FF8_HTML.replace("<body>", "<body><style>.header-actions{translate:40px 0} #cramOpenStudyBtn{transform:translateX(40px)}</style>"));
+  // Prefixed transform.
+  ff8Fails(".header-actions{translate:40px 0} #cramOpenStudyBtn{-webkit-transform:translateX(40px)}");
+  // A rule that sets the same property on the same element may be the cascade winner: every candidate is checked.
+  ff8Fails(".header-actions{translate:40px 0} .cram-open-study{transform:translateX(0)} #cramOpenStudyBtn:active{transform:translateX(40px)}");
+  // Unprovable values in a composing rule fail closed.
+  assert.ok(ff8(".header-actions{translate:var(--shift)} #cramOpenStudyBtn{transform:translateX(10px)}").length > 0, "var() translate on an ancestor must fail closed");
+  // Keyframes that move an ancestor are candidates for it as well.
+  ff8Fails("@keyframes slide{from{translate:0 0}to{translate:40px 0}} .header-actions{animation:slide 1s forwards} #cramOpenStudyBtn{transform:translateX(40px)}");
+});
+
+test("ff8 D5: composed guard does not flag provably safe compositions or unrelated elements", () => {
+  ff8Passes(".header-actions{translate:30px 0} #cramOpenStudyBtn{transform:translateX(30px)}"); // 60px <= 64px
+  ff8Passes(".header-actions{scale:0.8} #cramOpenStudyBtn{transform:scale(0.8)}"); // 0.64 >= 0.5
+  ff8Passes(".header-actions #resetBtn{translate:500px} #shuffleBtn{transform:translateX(500px)} .elsewhere{translate:500px}");
+  ff8Passes(".nowhere .cram-open-study{translate:500px} .header-actions > .action-btn + .zzz{translate:500px} .zzz ~ #cramOpenStudyBtn{translate:500px}");
+  ff8Passes(".cram-open-study::before{transform:translateX(500px)} #cramOpenStudyBtn:hover{transform:translateY(-2px)}");
+  ff8Passes("#cramOpenStudyBtn{transform:rotate(90deg)} .header-actions{transform:rotate(1deg)}");
+  ff8Passes("");
+});
+
+test("ff8 D5: transform-origin rotation displacement is accounted for", () => {
+  // Rotating about a far/corner origin swings the opener away; the old guard only read the translate part (0).
+  ff8Fails("#cramOpenStudyBtn{transform:rotate(90deg);transform-origin:0 0}");
+  ff8Fails("#cramOpenStudyBtn{transform:rotate(180deg);transform-origin:left top}");
+  ff8Fails("#cramOpenStudyBtn{transform:rotate(90deg);transform-origin:200px 0}");
+  ff8Fails("#cramOpenStudyBtn{transform:rotate(45deg);transform-origin:-300px 50%}");
+  ff8Fails("#cramOpenStudyBtn{rotate:90deg;transform-origin:100% 100%}");
+  ff8Fails("#cramOpenStudyBtn{-webkit-transform:rotate(90deg);-webkit-transform-origin:0 0}");
+  // Origin and transform in different rules.
+  ff8Fails(".cram-open-study{transform-origin:left top} #cramOpenStudyBtn{transform:rotate(180deg)}");
+  // Origin on the ancestor displaces the opener sitting inside it.
+  ff8Fails(".header-actions{transform:rotate(90deg);transform-origin:0 0}");
+  ff8Fails(".header-actions{transform:rotate(180deg);transform-origin:top left}");
+  // Rotation displacement adds to a plain translation.
+  ff8Fails(".header-actions{translate:40px 0} #cramOpenStudyBtn{transform:rotate(30deg);transform-origin:-200px 50%}");
+  // An origin we cannot evaluate while the linear part is not the identity fails closed.
+  ff8Fails("#cramOpenStudyBtn{transform:rotate(30deg);transform-origin:var(--o)}");
+  ff8Fails("#cramOpenStudyBtn{transform:rotate(30deg);transform-origin:calc(1px + 2px) 0}");
+  ff8Fails("#cramOpenStudyBtn{transform:rotate(30deg);transform-origin:left left}");
+  // Safe: default / centered origins, tiny angles, or an identity linear part.
+  ff8Passes("#cramOpenStudyBtn{transform:rotate(90deg)}");
+  ff8Passes("#cramOpenStudyBtn{transform:rotate(90deg);transform-origin:center}");
+  ff8Passes("#cramOpenStudyBtn{transform:rotate(90deg);transform-origin:50% 50%}");
+  ff8Passes("#cramOpenStudyBtn{transform:rotate(5deg);transform-origin:left top}");
+  ff8Passes("#cramOpenStudyBtn{transform:translateX(10px);transform-origin:var(--o)}");
+  ff8Passes("#cramOpenStudyBtn{transform-origin:left top}");
+});
+
+test("ff8 D5: the real chapter-1 openers stay reachable once composed across every matching rule and ancestor", () => {
+  const found = composedTransformViolations({ html, css });
+  assert.deepEqual(found, [], `composed transforms on the real page must be clean: ${found.join(" | ")}`);
+  // Mutations of the real stylesheet: the guard must see the real opener chain (cramOpenStudyBtn inside .header-actions,
+  // fsrOpenStudyBtn inside .workspace-actions) and fail when a cross-rule composition or origin swing is appended.
+  for (const extra of [
+    ".header-actions{translate:40px 0} #cramOpenStudyBtn{transform:translateX(40px)}",
+    ".workspace-actions{translate:40px 0} #fsrOpenStudyBtn{transform:translateX(40px)}",
+    "#flashcardsWorkspace{translate:40px 0} .fsr-open-study{transform:translateX(40px)}",
+    ".header-actions{transform:rotate(90deg);transform-origin:0 0}",
+    "#cramOpenBtn{transform:rotate(90deg);transform-origin:200px 0}",
+  ]) {
+    assert.ok(composedTransformViolations({ html, css: `${css}\n${extra}` }).length > 0, `real page + { ${extra} } must fail the composed guard`);
+  }
+});
