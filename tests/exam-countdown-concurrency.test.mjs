@@ -154,107 +154,147 @@ const labelOf = (mount) => mount.attributes["aria-label"] || "";
 
 // --- D1: concurrent refresh -------------------------------------------------
 
-test("D1: a superseded probe resolving late must not overwrite the newer render", { timeout: 5_000 }, async () => {
+test("D1: concurrent refresh calls coalesce onto exactly one fetch and one shared promise", { timeout: 5_000 }, async () => {
   const { fetchImpl, calls } = deferredFetch();
   await withEnv(fetchImpl, async ({ mount, timers, unhandled }) => {
     const controller = countdown.init();
-    assert.equal(calls.length, 1, "init starts probe A");
-    const second = controller.refresh(); // probe B supersedes A
-    assert.equal(calls.length, 2, "refresh starts probe B");
-
-    calls[1].resolve(okResponse("Exam NEW"));
-    await second;
-    assert.equal(mount.hidden, false);
-    assert.match(labelOf(mount), /Exam NEW/);
-
-    calls[0].resolve(okResponse("Exam STALE")); // old probe answers after the newer one rendered
-    await flush();
-    assert.match(labelOf(mount), /Exam NEW/, "stale response must not replace the newer render");
-    assert.doesNotMatch(labelOf(mount), /Exam STALE/);
-
-    controller.stop();
-    assert.equal(timers.activeTimeouts(), 0, "no deadline timer left after supersede + settle + stop");
-    assert.deepEqual(unhandled, []);
-  });
-});
-
-test("D1: a superseded probe failing late must not hide the newer render", { timeout: 5_000 }, async () => {
-  const { fetchImpl, calls } = deferredFetch();
-  await withEnv(fetchImpl, async ({ mount, timers, unhandled }) => {
-    const controller = countdown.init();
+    assert.equal(calls.length, 1, "init starts the one probe");
     const second = controller.refresh();
-    calls[1].resolve(okResponse("Exam NEW"));
-    await second;
-    assert.equal(mount.hidden, false);
+    const third = controller.refresh();
+    assert.equal(calls.length, 1, "refresh while a probe is in flight must not fetch again");
+    assert.equal(second, third, "concurrent callers share the same in-flight promise");
+    assert.equal(calls[0].signal.aborted, false, "the in-flight probe is not cancelled or restarted");
+    assert.equal(timers.activeTimeouts(), 1, "one deadline timer, not one per call");
 
-    calls[0].reject(new Error("old probe network failure"));
+    let settled = false;
+    second.then(() => { settled = true; });
     await flush();
-    assert.equal(mount.hidden, false, "stale failure must not fail-close the newer render");
-    assert.match(labelOf(mount), /Exam NEW/);
+    assert.equal(settled, false, "shared promise stays pending until the single fetch settles");
+
+    calls[0].resolve(okResponse("Exam SHARED"));
+    await Promise.all([second, third]);
+    assert.equal(mount.hidden, false);
+    assert.match(labelOf(mount), /Exam SHARED/);
+    assert.equal(calls.length, 1, "still exactly one fetch for all callers");
+    assert.equal(timers.activeTimeouts(), 0);
 
     controller.stop();
-    assert.equal(timers.activeTimeouts(), 0);
     assert.deepEqual(unhandled, []);
   });
 });
 
-test("D1: only the latest of three overlapping probes may render, in any settle order", { timeout: 5_000 }, async () => {
+test("D1: two refresh() calls made while idle share one fetch and the same promise", { timeout: 5_000 }, async () => {
   const { fetchImpl, calls } = deferredFetch();
-  await withEnv(fetchImpl, async ({ mount, timers }) => {
-    const controller = countdown.init(); // probe 0
-    controller.refresh(); // probe 1
-    const last = controller.refresh(); // probe 2
-    assert.equal(calls.length, 3);
-
-    calls[1].resolve(okResponse("Exam MID"));
-    await flush();
-    assert.equal(mount.hidden, true, "superseded probe must not render at all");
-    calls[2].resolve(okResponse("Exam LAST"));
-    await last;
+  await withEnv(fetchImpl, async ({ mount, unhandled }) => {
+    const controller = countdown.init();
     calls[0].resolve(okResponse("Exam FIRST"));
     await flush();
-    assert.match(labelOf(mount), /Exam LAST/);
+    assert.equal(calls.length, 1);
+    assert.match(labelOf(mount), /Exam FIRST/);
 
+    const a = controller.refresh();
+    const b = controller.refresh();
+    assert.equal(calls.length, 2, "idle refresh starts exactly one new fetch");
+    assert.equal(a, b, "second call returns the same promise");
+    calls[1].resolve(okResponse("Exam SECOND"));
+    await Promise.all([a, b]);
+    assert.match(labelOf(mount), /Exam SECOND/);
+
+    const c = controller.refresh(); // previous probe settled: a new one may start
+    assert.equal(calls.length, 3, "after settlement the next refresh fetches again");
+    assert.notEqual(c, a);
+    calls[2].resolve(okResponse("Exam THIRD"));
+    await c;
+    assert.match(labelOf(mount), /Exam THIRD/);
+    controller.stop();
+    assert.deepEqual(unhandled, []);
+  });
+});
+
+test("D1: a coalesced failing probe fails closed once for every caller and then retries", { timeout: 5_000 }, async () => {
+  const { fetchImpl, calls } = deferredFetch();
+  await withEnv(fetchImpl, async ({ mount, timers, unhandled }) => {
+    const controller = countdown.init();
+    mount.hidden = false; // a failure render flips this back
+    const a = controller.refresh();
+    const b = controller.refresh();
+    assert.equal(a, b);
+    assert.equal(calls.length, 1);
+
+    calls[0].reject(new Error("network failure"));
+    await Promise.all([a, b]);
+    assert.equal(mount.hidden, true, "failure hides the countdown");
+    assert.equal(timers.activeTimeouts(), 0);
+
+    const retry = controller.refresh();
+    assert.equal(calls.length, 2, "a failed probe does not wedge refresh(); the next call retries");
+    calls[1].resolve(okResponse("Exam RETRY"));
+    await retry;
+    assert.match(labelOf(mount), /Exam RETRY/);
+    controller.stop();
+    assert.equal(timers.activeTimeouts(), 0);
+    assert.deepEqual(unhandled, []);
+  });
+});
+
+test("D1: focus, visibility and interval triggers during a probe do not restart it", { timeout: 5_000 }, async () => {
+  const { fetchImpl, calls } = deferredFetch();
+  await withEnv(fetchImpl, async ({ mount, browser, timers }) => {
+    const controller = countdown.init();
+    browser.fire("focus");
+    browser.fire("focus");
+    assert.equal(calls.length, 1, "focus during an in-flight probe coalesces");
+    assert.equal(calls[0].signal.aborted, false);
+    assert.equal(timers.activeTimeouts(), 1);
+    calls[0].resolve(okResponse("Exam ONCE"));
+    await flush();
+    assert.match(labelOf(mount), /Exam ONCE/);
     controller.stop();
     assert.equal(timers.activeTimeouts(), 0);
   });
 });
 
-test("D1: superseding a probe aborts its signal and clears its deadline timer", { timeout: 5_000 }, async () => {
-  const { fetchImpl, calls } = deferredFetch();
-  await withEnv(fetchImpl, async ({ timers }) => {
-    const controller = countdown.init();
-    assert.equal(timers.activeTimeouts(), 1, "one live deadline timer for probe A");
-    controller.refresh();
-    assert.equal(timers.activeTimeouts(), 1, "A's timer cleared on supersede; only B's remains");
-    assert.equal(calls[0].signal.aborted, true, "superseded probe's network is aborted");
-    assert.equal(calls[1].signal.aborted, false);
-    controller.stop();
+test("D1: a hung probe is bounded by its deadline and a later refresh then starts a fresh one", { timeout: 5_000 }, async () => {
+  const calls = [];
+  const fetchImpl = (_url, options = {}) => {
+    const d = deferred();
+    calls.push({ signal: options.signal, ...d });
+    options.signal?.addEventListener("abort", () => d.reject(abortError()), { once: true });
+    return d.promise;
+  };
+  await withEnv(fetchImpl, async ({ mount, timers, unhandled }) => {
+    const controller = countdown.init({ probeTimeoutMs: 40 });
+    const shared = controller.refresh();
+    assert.equal(calls.length, 1);
+    await shared; // deadline fires, probe fails closed, in-flight slot is released
+    assert.equal(mount.hidden, true);
     assert.equal(timers.activeTimeouts(), 0);
+    const next = controller.refresh();
+    assert.equal(calls.length, 2, "timed-out probe must not coalesce later calls forever");
+    assert.notEqual(next, shared);
+    calls[1].resolve(okResponse("Exam AFTER TIMEOUT"));
+    await next;
+    assert.match(labelOf(mount), /Exam AFTER TIMEOUT/);
+    controller.stop();
+    assert.deepEqual(unhandled, []);
   });
 });
 
 // --- D2: stop() during a pending fetch -------------------------------------
 
-test("D1: an abort listener that re-enters refresh() during supersede must not leak the nested probe", { timeout: 5_000 }, async () => {
+test("D2: an abort listener that re-enters refresh() during stop() starts nothing and leaks nothing", { timeout: 5_000 }, async () => {
   const signals = [];
   let outstanding = 0;
   let controller;
-  let reenter = true;
   const fetchImpl = (_url, options = {}) => {
     const { signal } = options;
     signals.push(signal);
     outstanding += 1;
-    const index = signals.length;
     return new Promise((_resolve, reject) => {
       signal.addEventListener("abort", () => {
         outstanding -= 1;
         reject(abortError());
-        // Only the first fetch's abort re-enters refresh(), synchronously.
-        if (index === 1 && reenter) {
-          reenter = false;
-          controller.refresh();
-        }
+        controller.refresh(); // synchronous re-entry while stop() is cancelling
       }, { once: true });
     });
   };
@@ -263,41 +303,38 @@ test("D1: an abort listener that re-enters refresh() during supersede must not l
     assert.equal(signals.length, 1, "init starts 1 fetch");
     assert.equal(timers.activeTimeouts(), 1, "init holds 1 deadline timer");
 
-    controller.refresh(); // cancels probe 1 -> abort listener -> nested refresh()
-    await flush();
     controller.stop();
     await flush();
 
-    assert.ok(signals.length >= 2, "nested refresh must have started a fetch");
+    assert.equal(signals.length, 1, "re-entrant refresh after stop() must not start a fetch");
     assert.equal(outstanding, 0, "no fetch left outstanding after stop()");
     assert.equal(timers.activeTimeouts(), 0, "no deadline timer left after stop()");
     assert.equal(browser.activeListeners(), 0, "no lifecycle listeners left after stop()");
     assert.equal(browser.activeIntervals(), 0, "no interval left after stop()");
-    signals.forEach((signal, i) => {
-      assert.equal(signal.aborted, true, `signal ${i + 1} of ${signals.length} must be aborted`);
-    });
+    assert.equal(signals[0].aborted, true);
     assert.deepEqual(unhandled, []);
   });
 });
 
-test("D1: an abort listener that calls stop() during supersede leaves no fetch or timer", { timeout: 5_000 }, async () => {
+test("D2: an abort listener that calls stop() again during stop() is harmless and idempotent", { timeout: 5_000 }, async () => {
   const signals = [];
   let controller;
   const fetchImpl = (_url, options = {}) => {
     signals.push(options.signal);
-    const first = signals.length === 1;
     return new Promise((_resolve, reject) => {
       options.signal.addEventListener("abort", () => {
         reject(abortError());
-        if (first) controller.stop();
+        controller.stop();
       }, { once: true });
     });
   };
   await withEnv(fetchImpl, async ({ browser, timers, unhandled }) => {
     controller = countdown.init();
-    await controller.refresh(); // abort listener stops the controller mid-supersede
+    const pending = controller.refresh(); // coalesces onto the init probe
+    controller.stop();
+    await pending; // the shared promise must still settle after stop()
     await flush();
-    assert.equal(signals.length, 1, "refresh after a re-entrant stop() must not start another fetch");
+    assert.equal(signals.length, 1);
     assert.equal(timers.activeTimeouts(), 0);
     assert.equal(browser.activeListeners(), 0);
     assert.equal(browser.activeIntervals(), 0);
@@ -428,14 +465,14 @@ for (const [mode, options] of [
     );
   });
 
-  test(`D4 [${mode}]: stop() and supersede during a pending probe return timers to baseline`, { timeout: 5_000 }, async () => {
+  test(`D4 [${mode}]: stop() during a pending coalesced probe returns timers to baseline`, { timeout: 5_000 }, async () => {
     const { fetchImpl } = deferredFetch();
     await withEnv(fetchImpl, async ({ browser, timers }) => {
       const baseline = timers.activeTimeouts();
       const controller = countdown.init();
       controller.refresh();
       controller.refresh();
-      assert.equal(timers.activeTimeouts(), baseline + 1, "only the newest probe holds a timer");
+      assert.equal(timers.activeTimeouts(), baseline + 1, "coalesced calls share one probe timer");
       controller.stop();
       assert.equal(timers.activeTimeouts(), baseline);
       assert.equal(browser.activeIntervals(), 0);
@@ -448,8 +485,9 @@ for (const [mode, options] of [
 // A fetch implementation (or anything it triggers: a focus handler, a service
 // worker shim, a test double) may call refresh()/stop() *synchronously* while
 // the very first fetch() of a probe is still on the stack, i.e. before the
-// probe has been published as the active one. The supersede design must still
-// leave exactly one live probe once the stack unwinds.
+// probe has been published as the active one. The in-flight promise is
+// published before fetch runs, so re-entrant refresh() coalesces and stop()
+// is still honored.
 
 // fetch whose calls stay pending until settled, reject on abort like real
 // fetch, and run `hook(callNumber)` synchronously on entry.
@@ -468,29 +506,23 @@ function reentrantFetch(hook) {
 
 const liveCalls = (calls) => calls.filter((call) => !call.signal.aborted);
 
-test("E1: focus fired synchronously inside the first fetch leaves exactly one live probe", { timeout: 5_000 }, async () => {
+test("E1: focus fired synchronously inside the first fetch coalesces onto that probe", { timeout: 5_000 }, async () => {
   let browserRef;
   const { fetchImpl, calls } = reentrantFetch((n) => {
-    if (n === 1) browserRef.fire("focus"); // refresh() re-enters before probe 1 is published
+    if (n === 1) browserRef.fire("focus"); // refresh() re-enters before probe 1 returns
   });
   await withEnv(fetchImpl, async ({ mount, browser, timers, unhandled }) => {
     browserRef = browser;
     const controller = countdown.init();
     await flush();
-    assert.equal(calls.length, 2, "init fetch + the re-entrant focus refresh");
-    assert.equal(liveCalls(calls).length, 1, "exactly one probe still active after reentrancy settles");
-    assert.equal(liveCalls(calls)[0], calls[1], "the newest probe is the survivor");
-    assert.equal(calls[0].signal.aborted, true, "superseded probe is aborted");
-    assert.ok(timers.activeTimeouts() <= 1, `pending deadline timers must be <= 1, got ${timers.activeTimeouts()}`);
+    assert.equal(calls.length, 1, "re-entrant focus refresh must coalesce, not start a second fetch");
+    assert.equal(liveCalls(calls).length, 1, "the one probe is still live (not aborted)");
+    assert.equal(timers.activeTimeouts(), 1, "exactly one pending deadline timer");
 
-    calls[0].resolve(okResponse("Exam STALE")); // stale settlement must never render
+    calls[0].resolve(okResponse("Exam ONLY"));
     await flush();
-    assert.equal(mount.hidden, true, "stale settlement must not render");
-    calls[1].resolve(okResponse("Exam LATEST"));
-    await flush();
-    assert.match(labelOf(mount), /Exam LATEST/);
-    assert.doesNotMatch(labelOf(mount), /Exam STALE/);
-    assert.equal(timers.activeTimeouts(), 0, "no deadline timer left once the live probe settles");
+    assert.match(labelOf(mount), /Exam ONLY/);
+    assert.equal(timers.activeTimeouts(), 0, "no deadline timer left once the probe settles");
 
     controller.stop();
     assert.equal(browser.activeIntervals(), 0);
@@ -500,32 +532,30 @@ test("E1: focus fired synchronously inside the first fetch leaves exactly one li
   });
 });
 
-test("E1: refresh() called synchronously inside a refresh's fetch leaves one live probe and no stale render", { timeout: 5_000 }, async () => {
+test("E1: refresh() called synchronously inside a refresh's fetch coalesces onto the outer probe", { timeout: 5_000 }, async () => {
   let controller;
   let armed = false;
+  let nested;
   const { fetchImpl, calls } = reentrantFetch(() => {
     if (!armed) return;
     armed = false; // only the first armed fetch re-enters
-    controller.refresh();
+    nested = controller.refresh();
   });
   await withEnv(fetchImpl, async ({ mount, browser, timers, unhandled }) => {
     controller = countdown.init();
+    calls[0].resolve(okResponse("Exam FIRST"));
+    await flush();
     assert.equal(calls.length, 1);
     armed = true;
-    controller.refresh(); // fetch #2 synchronously calls refresh() -> fetch #3
-    await flush();
-    assert.equal(calls.length, 3, "outer refresh + nested refresh");
-    assert.equal(liveCalls(calls).length, 1, "exactly one active probe after reentrancy settles");
-    assert.equal(liveCalls(calls)[0], calls[2]);
+    const outer = controller.refresh(); // fetch #2 synchronously calls refresh()
+    assert.equal(calls.length, 2, "outer refresh fetches once; the nested call must not fetch");
+    assert.equal(nested, outer, "nested call returns the outer in-flight promise");
+    assert.equal(calls[1].signal.aborted, false);
     assert.equal(timers.activeTimeouts(), 1, "exactly one pending deadline timer, no accumulation");
 
-    calls[2].resolve(okResponse("Exam NESTED"));
-    await flush();
+    calls[1].resolve(okResponse("Exam NESTED"));
+    await outer;
     assert.match(labelOf(mount), /Exam NESTED/);
-    calls[1].resolve(okResponse("Exam OUTER STALE")); // outer (superseded) probe answers last
-    calls[0].resolve(okResponse("Exam FIRST STALE"));
-    await flush();
-    assert.match(labelOf(mount), /Exam NESTED/, "stale settlement never renders");
     assert.equal(timers.activeTimeouts(), 0);
 
     controller.stop();
@@ -545,21 +575,24 @@ test("E1: stop() called synchronously inside fetch is honored (no render, no liv
   });
   await withEnv(fetchImpl, async ({ mount, browser, timers, unhandled }) => {
     controller = countdown.init();
+    calls[0].resolve(okResponse("Exam FIRST"));
+    await flush();
     armed = true;
     await controller.refresh();
     await flush();
     assert.equal(calls.length, 2, "init fetch + the refresh whose fetch stopped the controller");
-    assert.equal(liveCalls(calls).length, 0, "no probe may stay live after stop()");
+    assert.equal(calls[1].signal.aborted, true, "the probe started during stop() is cancelled");
     assert.equal(timers.activeTimeouts(), 0, "no deadline timer after stop()");
     assert.equal(browser.activeListeners(), 0);
     assert.equal(browser.activeIntervals(), 0);
 
-    calls.forEach((call) => call.resolve(okResponse("Exam AFTER STOP")));
+    calls[1].resolve(okResponse("Exam AFTER STOP"));
     await flush();
-    assert.equal(mount.hidden, true, "stopped controller must not render");
+    assert.doesNotMatch(labelOf(mount), /AFTER STOP/, "stopped controller must not render");
     await controller.refresh();
     assert.equal(calls.length, 2, "refresh() after stop() starts no new probe");
     assert.equal(timers.activeTimeouts(), 0);
     assert.deepEqual(unhandled, []);
   });
 });
+

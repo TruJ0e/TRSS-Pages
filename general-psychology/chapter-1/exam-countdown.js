@@ -321,16 +321,32 @@
       }
     }
 
-    // Latest-wins: starting a probe cancels the previous one, and only the
-    // probe that still holds the newest generation (and a running controller)
-    // may touch the mount, whether it succeeded or failed.
-    async function refresh() {
-      if (stopped) return;
-      cancelActiveProbe();
-      // A re-entrant abort listener may have stopped the controller.
-      if (stopped) return;
+    // Coalescing: while a probe is in flight, refresh() returns that probe's
+    // promise instead of starting (or restarting) another one, so overlapping
+    // triggers (init, focus, visibility, interval) share exactly one fetch and
+    // one deadline timer. The in-flight promise is published *before* the
+    // probe's fetch runs, so a synchronous re-entrant refresh() from inside
+    // fetch() coalesces too. Only the probe that still holds the current
+    // generation (and a running controller) may touch the mount; stop()
+    // bumps the generation so a late settlement is ignored.
+    let inFlight = null;
+
+    function refresh() {
+      if (stopped) return Promise.resolve();
+      if (inFlight) return inFlight;
       generation += 1;
       const id = generation;
+      let release;
+      const flight = new Promise((resolve) => { release = resolve; });
+      inFlight = flight;
+      runProbe(id).catch(() => {}).then(() => {
+        if (inFlight === flight) inFlight = null;
+        release();
+      });
+      return flight;
+    }
+
+    async function runProbe(id) {
       const isCurrent = () => !stopped && id === generation;
       const probe = startProbe(async (signal) => {
         const response = await fetch(scheduleUrl, {
@@ -342,10 +358,10 @@
         return response.json();
       }, probeTimeoutMs);
       // fetch() runs synchronously inside startProbe, so it (or anything it
-      // triggers) may have called refresh()/stop() before this probe was ever
-      // published. If so this probe is already superseded: cancel it instead
-      // of publishing it over the newer active probe (which would orphan that
-      // probe's fetch and deadline timer).
+      // triggers) may have called stop() before this probe was ever published.
+      // If so this probe is already invalidated: cancel it instead of
+      // publishing it as the active probe (which would orphan its fetch and
+      // deadline timer).
       if (!isCurrent()) {
         probe.promise.catch(() => {});
         probe.cancel();
@@ -379,6 +395,7 @@
         if (stopped) return;
         stopped = true;
         generation += 1;
+        inFlight = null;
         cancelActiveProbe();
         document.removeEventListener("visibilitychange", onVisibility);
         window.removeEventListener("focus", onFocus);
