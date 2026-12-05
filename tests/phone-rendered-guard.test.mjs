@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { CHAPTER_URL, loadPlaywright, startServer } from "./lib/browser-harness.mjs";
-import { KNOWN_CSS_PROPERTIES } from "./lib/known-css-properties.mjs";
+import { FUTURE_CSS_PROPERTIES, KNOWN_CSS_PROPERTIES } from "./lib/known-css-properties.mjs";
 import { collectState, renderedViolations } from "./lib/rendered-guard.mjs";
 
 let browser;
@@ -86,6 +86,13 @@ const REJECTED = [
   { why: "FF10-1 layout excursion 40px + opener translateY(40px)", view: LANDING, css: `${LAYOUT_EXCURSION_40} #cramOpenBtn{transform:translateY(40px)!important}` },
   { why: "FF10-1 layout excursion 40px + opener translate property 40px", view: LANDING, css: `${LAYOUT_EXCURSION_40} #cramOpenBtn{translate:0 40px!important}` },
   { why: "FF10-1 layout excursion 40px + parent translateY(40px)", view: LANDING, css: `${LAYOUT_EXCURSION_40} :has(> #cramOpenBtn){transform:translateY(40px)!important}` },
+  // FF11: display:contents ancestors are transparent to the excursion comparison (compared against the nearest
+  // boxed ancestor), so a contents parent cannot hide a grandparent excursion or a combined layout+transform drift.
+  { why: "FF11 contents parent + grandparent top:10000px", view: LANDING, css: ":has(> #cramOpenBtn){display:contents!important} :has(> * > #cramOpenBtn){position:relative!important;top:10000px!important}" },
+  { why: "FF11 contents parent + grandparent top:80px", view: LANDING, css: ":has(> #cramOpenBtn){display:contents!important} :has(> * > #cramOpenBtn){position:relative!important;top:80px!important}" },
+  { why: "FF11 contents parent + grandparent excursion 40px + opener translateY(40px)", view: LANDING, css: ":has(> #cramOpenBtn){display:contents!important} :has(> * > #cramOpenBtn){position:relative!important;top:49px!important} #cramOpenBtn{transform:translateY(40px)!important}" },
+  // FF11: a zero-height boxed wrapper is a point box; pushed 10000px it is caught at the wrapper-vs-grandparent pair.
+  { why: "FF11 zero-height wrapper top:10000px", view: LANDING, css: ":has(> #cramOpenBtn){height:0!important;position:relative!important;top:10000px!important}" },
 ];
 
 // Cumulative displacement the rendered guard must still permit (exact nets within the 48px bound).
@@ -96,10 +103,16 @@ const ACCEPTED_DISPLACEMENT = [
   { why: "parent +30px / opener -30px nets to zero", css: ":has(> #cramOpenBtn){transform:translateY(30px)!important} #cramOpenBtn{transform:translateY(-30px)!important}" },
   { why: "parent 20px + opener 20px", css: ":has(> #cramOpenBtn){transform:translateY(20px)!important} #cramOpenBtn{transform:translateY(20px)!important}" },
   // FF10: layout excursion and transform that cancel, or that together stay within the bound.
+  // ff11: the layout side is judged as drift (relative-offset net), so the bounded cases use offsets whose drift
+  // itself is within the bound (top:24px drifts 24px, not the 24px past-edge excursion top:33px produced).
   { why: "FF10-1 layout excursion 40px + opener translateY(-40px) nets to zero", css: `${LAYOUT_EXCURSION_40} #cramOpenBtn{transform:translateY(-40px)!important}` },
-  { why: "FF10-1 layout excursion 24px + opener translateY(24px)", css: ":has(> #cramOpenBtn){position:relative!important;top:33px!important} #cramOpenBtn{transform:translateY(24px)!important}" },
-  { why: "FF10-1 layout excursion 20px + opener translateY(20px)", css: ":has(> #cramOpenBtn){position:relative!important;top:29px!important} #cramOpenBtn{transform:translateY(20px)!important}" },
-  { why: "FF10-1 layout excursion 40px alone", css: LAYOUT_EXCURSION_40 },
+  { why: "FF10-1 layout drift 24px + opener translateY(24px)", css: ":has(> #cramOpenBtn){position:relative!important;top:24px!important} #cramOpenBtn{transform:translateY(24px)!important}" },
+  { why: "FF10-1 layout drift 20px + opener translateY(20px)", css: ":has(> #cramOpenBtn){position:relative!important;top:20px!important} #cramOpenBtn{transform:translateY(20px)!important}" },
+  { why: "FF10-1 layout drift 40px alone", css: ":has(> #cramOpenBtn){position:relative!important;top:40px!important}" },
+  // FF11: a contents parent by itself hides nothing; bounded drift through it still passes.
+  { why: "FF11 contents parent alone", css: ":has(> #cramOpenBtn){display:contents!important}" },
+  { why: "FF11 contents parent + opener translateY(40px)", css: ":has(> #cramOpenBtn){display:contents!important} #cramOpenBtn{transform:translateY(40px)!important}" },
+  { why: "FF11 contents parent + grandparent drift 20px + opener translateY(20px)", css: ":has(> #cramOpenBtn){display:contents!important} :has(> * > #cramOpenBtn){position:relative!important;top:20px!important} #cramOpenBtn{transform:translateY(20px)!important}" },
 ];
 
 for (const mutation of REJECTED) {
@@ -149,6 +162,15 @@ test("rendered guard judges layout excursion + transform net together, fails clo
     assert.ok(judged({ excursionDown: bad }).length > 0, `excursionDown ${bad} must fail`);
     assert.ok(judged({ excursionUp: bad }).length > 0, `excursionUp ${bad} must fail`);
   }
+  // ff11: relative-offset drift is judged as layout displacement even with zero past-edge excursion (an offset
+  // inside a taller ancestor's slack), and it nets against the transform displacement by direction.
+  assert.ok(judged({ excursionDown: 0, excursionUp: 0, excursionTotal: 0, relativeDisplacementY: 80, transformDisplacementY: 0 }).length > 0, "80px relative drift alone must fail");
+  assert.ok(judged({ excursionDown: 0, excursionUp: 0, excursionTotal: 0, relativeDisplacementY: 49, transformDisplacementY: 40 }).length > 0, "49px relative drift + 40px transform must fail");
+  assert.ok(judged({ excursionDown: 0, excursionUp: 0, excursionTotal: 0, relativeDisplacementY: -80, transformDisplacementY: 0 }).length > 0, "-80px relative drift alone must fail");
+  assert.deepEqual(judged({ excursionDown: 0, excursionUp: 0, excursionTotal: 0, relativeDisplacementY: 24, transformDisplacementY: 24 }), [], "24px drift + 24px transform must pass");
+  assert.deepEqual(judged({ excursionDown: 0, excursionUp: 0, excursionTotal: 0, relativeDisplacementY: 49, transformDisplacementY: -40 }), [], "49px drift + -40px transform nets to 9px and must pass");
+  assert.ok(judged({ relativeDisplacementY: Number.NaN }).length > 0, "unmeasurable relative drift must fail");
+  assert.ok(judged({ relativeDisplacementY: undefined }).length > 0, "missing relative drift must fail");
 });
 
 test("rendered guard accepts the untouched openers (landing and study)", { timeout: 180_000 }, async () => {
@@ -192,5 +214,20 @@ test("FF8-4 every KNOWN_CSS_PROPERTIES entry is a real browser property", { time
   assert.deepEqual(unknown, []);
   for (const required of ["color", "background", "opacity", "filter", "transform", "-webkit-filter", "-webkit-transform", "-webkit-mask-image", "mask-image", "content-visibility", "clip-path", "translate", "top", "inset"]) {
     assert.ok(KNOWN_CSS_PROPERTIES.has(required), `${required} must be a known property`);
+  }
+});
+
+// ff11 partition: FUTURE_CSS_PROPERTIES holds real spec/draft names the validating Chromium does not support yet.
+// The partition must stay disjoint from KNOWN, every future name must be a well-formed identifier, and no future
+// name may be a guarded property (a future guarded property would need dispatch, not ordinary treatment). When a
+// future name gains browser support it belongs in KNOWN; the KNOWN re-validation above is the moving gate.
+test("FF8-4 future-property partition is disjoint, well-formed, and holds no guarded property", { timeout: 180_000 }, async () => {
+  assert.ok(FUTURE_CSS_PROPERTIES.size > 0, "future partition must not be empty (names are partitioned, never dropped)");
+  for (const name of FUTURE_CSS_PROPERTIES) {
+    assert.ok(!KNOWN_CSS_PROPERTIES.has(name), `${name} must not be in both partitions`);
+    assert.match(name, /^-?[a-z][a-z0-9-]*$/, `${name} must be a well-formed property identifier`);
+  }
+  for (const guarded of ["opacity", "clip-path", "-webkit-clip-path", "transform", "-webkit-transform", "scale", "filter", "-webkit-filter", "mask", "mask-image", "-webkit-mask", "-webkit-mask-image", "content-visibility", "translate", "top", "bottom", "inset", "inset-block", "inset-block-start", "inset-block-end", "margin", "margin-top", "margin-block-start"]) {
+    assert.ok(!FUTURE_CSS_PROPERTIES.has(guarded), `${guarded} is guarded and must never sit in the future partition`);
   }
 });

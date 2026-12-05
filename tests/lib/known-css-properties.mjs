@@ -1,6 +1,13 @@
 // Property names known to Chromium (computed-style longhands + shorthands + prefixed aliases), generated once via
 // CSS.supports(name, 'initial'). Used by the static guard to tell a *valid* escaped property (col\6fr -> color)
 // from a malformed/unknown one. tests/phone-rendered-guard.test.mjs re-validates every entry in a real browser.
+//
+// ff11 partition: names that are real CSS properties in specifications/drafts but that the validating Chromium
+// does not support yet (CSS.supports(name, 'initial') === false) live in FUTURE_CSS_PROPERTIES, not here. The
+// static guard treats a decoded future property as ordinary (a browser that does not know it ignores the
+// declaration; a future browser that does know it applies an ordinary, non-guarded property), while the rendered
+// re-validation asserts every KNOWN entry is browser-real and the partition stays disjoint and well-formed.
+// No name is dropped: KNOWN + FUTURE is the full original list.
 export const KNOWN_CSS_PROPERTIES = new Set([
   "-webkit-align-content", "-webkit-align-items", "-webkit-align-self", "-webkit-animation",
   "-webkit-animation-delay", "-webkit-animation-direction", "-webkit-animation-duration",
@@ -70,10 +77,7 @@ export const KNOWN_CSS_PROPERTIES = new Set([
   "buffered-rendering", "caption-side", "caret-animation", "caret-color", "caret-shape", "clear", "clip",
   "clip-path", "clip-rule", "color", "color-interpolation", "color-interpolation-filters", "color-rendering",
   "color-scheme", "column-count", "column-fill", "column-gap", "column-height", "column-rule",
-  "column-rule-break", "column-rule-color", "column-rule-inset", "column-rule-inset-cap",
-  "column-rule-inset-cap-end", "column-rule-inset-cap-start", "column-rule-inset-end",
-  "column-rule-inset-junction", "column-rule-inset-junction-end", "column-rule-inset-junction-start",
-  "column-rule-inset-start", "column-rule-style", "column-rule-visibility-items", "column-rule-width",
+  "column-rule-color", "column-rule-style", "column-rule-width",
   "column-span", "column-width", "column-wrap", "columns", "contain", "contain-intrinsic-block-size",
   "contain-intrinsic-height", "contain-intrinsic-inline-size", "contain-intrinsic-size",
   "contain-intrinsic-width", "container", "container-name", "container-type", "content", "content-visibility",
@@ -84,7 +88,7 @@ export const KNOWN_CSS_PROPERTIES = new Set([
   "corner-top-shape", "counter-increment", "counter-reset", "counter-set", "cursor", "cx", "cy", "d",
   "direction", "display", "dominant-baseline", "dynamic-range-limit", "empty-cells", "field-sizing", "fill",
   "fill-opacity", "fill-rule", "filter", "flex", "flex-basis", "flex-direction", "flex-flow", "flex-grow",
-  "flex-line-count", "flex-shrink", "flex-wrap", "float", "flood-color", "flood-opacity", "font", "font-family",
+  "flex-shrink", "flex-wrap", "float", "flood-color", "flood-opacity", "font", "font-family",
   "font-feature-settings", "font-kerning", "font-language-override", "font-optical-sizing", "font-palette",
   "font-size", "font-size-adjust", "font-stretch", "font-style", "font-synthesis", "font-synthesis-small-caps",
   "font-synthesis-style", "font-synthesis-weight", "font-variant", "font-variant-alternates",
@@ -112,18 +116,11 @@ export const KNOWN_CSS_PROPERTIES = new Set([
   "overscroll-behavior-inline", "overscroll-behavior-x", "overscroll-behavior-y", "padding", "padding-block",
   "padding-block-end", "padding-block-start", "padding-bottom", "padding-inline", "padding-inline-end",
   "padding-inline-start", "padding-left", "padding-right", "padding-top", "page", "page-break-after",
-  "page-break-before", "page-break-inside", "page-margin-safety", "page-orientation", "paint-order",
+  "page-break-before", "page-break-inside", "page-orientation", "paint-order",
   "perspective", "perspective-origin", "place-content", "place-items", "place-self", "pointer-events",
   "position", "position-anchor", "position-area", "position-try", "position-try-fallbacks",
   "position-try-order", "position-visibility", "print-color-adjust", "quotes", "r", "reading-flow",
-  "reading-order", "resize", "right", "rotate", "row-gap", "row-rule", "row-rule-break", "row-rule-color",
-  "row-rule-inset", "row-rule-inset-cap", "row-rule-inset-cap-end", "row-rule-inset-cap-start",
-  "row-rule-inset-end", "row-rule-inset-junction", "row-rule-inset-junction-end",
-  "row-rule-inset-junction-start", "row-rule-inset-start", "row-rule-style", "row-rule-visibility-items",
-  "row-rule-width", "ruby-align", "ruby-overhang", "ruby-position", "rule", "rule-break", "rule-color",
-  "rule-inset", "rule-inset-cap", "rule-inset-end", "rule-inset-junction", "rule-inset-start", "rule-overlap",
-  "rule-style", "rule-visibility-items", "rule-width", "rx", "ry", "scale", "scroll-axis-lock",
-  "scroll-behavior", "scroll-initial-target", "scroll-margin", "scroll-margin-block", "scroll-margin-block-end",
+  "reading-order", "resize", "right", "rotate", "row-gap", "ruby-align", "ruby-position", "rx", "ry", "scale", "scroll-behavior", "scroll-initial-target", "scroll-margin", "scroll-margin-block", "scroll-margin-block-end",
   "scroll-margin-block-start", "scroll-margin-bottom", "scroll-margin-inline", "scroll-margin-inline-end",
   "scroll-margin-inline-start", "scroll-margin-left", "scroll-margin-right", "scroll-margin-top",
   "scroll-marker-group", "scroll-padding", "scroll-padding-block", "scroll-padding-block-end",
@@ -137,7 +134,7 @@ export const KNOWN_CSS_PROPERTIES = new Set([
   "text-align-last", "text-anchor", "text-autospace", "text-box", "text-box-edge", "text-box-trim",
   "text-combine-upright", "text-decoration", "text-decoration-color", "text-decoration-line",
   "text-decoration-skip-ink", "text-decoration-style", "text-decoration-thickness", "text-emphasis",
-  "text-emphasis-color", "text-emphasis-position", "text-emphasis-style", "text-fit", "text-indent",
+  "text-emphasis-color", "text-emphasis-position", "text-emphasis-style", "text-indent",
   "text-justify", "text-orientation", "text-overflow", "text-rendering", "text-shadow", "text-size-adjust",
   "text-spacing-trim", "text-transform", "text-underline-offset", "text-underline-position", "text-wrap",
   "text-wrap-mode", "text-wrap-style", "timeline-scope", "timeline-trigger",
@@ -150,7 +147,11 @@ export const KNOWN_CSS_PROPERTIES = new Set([
   "user-select", "vector-effect", "vertical-align", "view-timeline", "view-timeline-axis",
   "view-timeline-inset", "view-timeline-name", "view-transition-class", "view-transition-group",
   "view-transition-name", "view-transition-scope", "visibility", "white-space", "white-space-collapse",
-  "widows", "width", "will-change", "window-drag", "word-break", "word-spacing", "word-wrap", "writing-mode",
+  "widows", "width", "will-change", "word-break", "word-spacing", "word-wrap", "writing-mode",
   "x", "y", "z-index", "zoom",
 ]);
 
+// Spec/draft properties not yet supported by the validating Chromium (see partition note above).
+export const FUTURE_CSS_PROPERTIES = new Set([
+  "column-rule-break", "column-rule-inset", "column-rule-inset-cap", "column-rule-inset-cap-end", "column-rule-inset-cap-start", "column-rule-inset-end", "column-rule-inset-junction", "column-rule-inset-junction-end", "column-rule-inset-junction-start", "column-rule-inset-start", "column-rule-visibility-items", "flex-line-count", "page-margin-safety", "row-rule", "row-rule-break", "row-rule-color", "row-rule-inset", "row-rule-inset-cap", "row-rule-inset-cap-end", "row-rule-inset-cap-start", "row-rule-inset-end", "row-rule-inset-junction", "row-rule-inset-junction-end", "row-rule-inset-junction-start", "row-rule-inset-start", "row-rule-style", "row-rule-visibility-items", "row-rule-width", "ruby-overhang", "rule", "rule-break", "rule-color", "rule-inset", "rule-inset-cap", "rule-inset-end", "rule-inset-junction", "rule-inset-start", "rule-overlap", "rule-style", "rule-visibility-items", "rule-width", "scroll-axis-lock", "text-fit", "window-drag",
+]);

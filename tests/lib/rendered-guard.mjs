@@ -80,27 +80,38 @@ export async function collectState(page, id) {
     // ff9 (FF8-1 residual): each node may stay within `tolerance` of its parent, and the excursions of the whole chain are
     // also summed (opener +48 and parent +48 is 96 from the grandparent), see excursionTotal below.
     const displaced = [];
+    // ff11 (seat3 contents bypass): a display:contents ancestor has no box, so it must be transparent to the
+    // excursion comparison, not a reason to skip it. The subject (starting at the opener) is compared against its
+    // nearest boxed ancestor; contents ancestors are walked through without resetting the subject, so
+    // contents + grandparent top:80px registers the opener's 80px excursion past the grandparent. A zero-height
+    // boxed ancestor is a point box: the subject's top must sit within tolerance of that point (its bottom has no
+    // extent to overflow), and the point itself is then judged against the next boxed ancestor, so a zero-height
+    // wrapper at top:10000px is caught at the wrapper-vs-grandparent pair.
     const chainExcursions = (onNode) => {
       let total = 0;
       let down = 0;
       let up = 0;
-      for (let node = el; node.parentElement && node.parentElement !== document.documentElement; node = node.parentElement) {
-        const parent = node.parentElement;
-        const ps = getComputedStyle(parent);
-        const pr = parent.getBoundingClientRect();
-        const nr = node.getBoundingClientRect();
-        if (ps.display === "contents" || getComputedStyle(node).display === "contents" || pr.height === 0 || nr.height === 0) continue;
-        if (/auto|scroll/.test(ps.overflowY)) continue;
-        total += Math.max(0, pr.top - nr.top, nr.bottom - pr.bottom);
-        down += Math.max(0, nr.bottom - pr.bottom);
-        up += Math.max(0, pr.top - nr.top);
-        if (onNode) onNode(node, parent, nr, pr);
+      let subject = el;
+      for (let anc = el.parentElement; anc && anc !== document.documentElement; anc = anc.parentElement) {
+        const as = getComputedStyle(anc);
+        if (as.display === "contents") continue;
+        const ar = anc.getBoundingClientRect();
+        const sr = subject.getBoundingClientRect();
+        if (/auto|scroll/.test(as.overflowY)) { subject = anc; continue; }
+        const pairDown = ar.height === 0 ? Math.max(0, sr.top - ar.top) : Math.max(0, sr.bottom - ar.bottom);
+        const pairUp = Math.max(0, ar.top - sr.top);
+        total += Math.max(pairDown, pairUp);
+        down += pairDown;
+        up += pairUp;
+        if (onNode) onNode(subject, anc, sr, ar);
+        subject = anc;
       }
       return { total, down, up };
     };
     chainExcursions((node, parent, nr, pr) => {
-      if (nr.top < pr.top - tolerance || nr.bottom > pr.bottom + tolerance) {
-        displaced.push(`${labelOf(node)} outside ${labelOf(parent)} (top ${Math.round(nr.top - pr.top)}px, bottom ${Math.round(nr.bottom - pr.bottom)}px)`);
+      const downPx = pr.height === 0 ? nr.top - pr.top : nr.bottom - pr.bottom;
+      if (nr.top < pr.top - tolerance || downPx > tolerance) {
+        displaced.push(`${labelOf(node)} outside ${labelOf(parent)} (top ${Math.round(nr.top - pr.top)}px, bottom ${Math.round(downPx)}px)`);
       }
     });
 
@@ -142,6 +153,30 @@ export async function collectState(page, id) {
     nodes.forEach((node, i) => put(node, savedTransitions[i]));
     const transformDisplacementY = withTransforms - withoutTransforms;
 
+    // ff11: exact net vertical displacement caused by relative-position offsets (top/bottom/inset-block on
+    // position:relative nodes in the chain), measured the same way as the transform net. Box excursion alone
+    // cannot see a relative offset that stays inside a taller ancestor's slack (grandparent top:80px inside an
+    // 800px-slack container registers 0 excursion at every pair), and a display:contents parent made that blind
+    // spot total. Relative offsets are pure visual offsets (they do not move flow), so neutralizing them measures
+    // their exact signed net: cancelling offsets cancel, same-sign offsets add. Absolutely-positioned nodes are
+    // excluded (their offsets are judged by box excursion against the parent chain); sticky offsets are
+    // scroll-dependent and likewise left to box excursion. Flow offsets (margins) are not neutralized: the
+    // intended layout includes them, and the static guard bounds their declarations.
+    const RELATIVE_PROPS = ["top", "bottom", "inset-block-start", "inset-block-end"];
+    const relativeNodes = nodes.filter((node) => getComputedStyle(node).position === "relative");
+    const withRelative = centreY();
+    const savedRelative = relativeNodes.map((node) => snapshot(node, RELATIVE_PROPS));
+    const savedRelativeTransitions = relativeNodes.map((node) => snapshot(node, ["transition"]));
+    for (const node of relativeNodes) {
+      node.style.setProperty("transition", "none", "important");
+      for (const p of RELATIVE_PROPS) node.style.setProperty(p, "auto", "important");
+    }
+    const withoutRelative = centreY();
+    relativeNodes.forEach((node, i) => put(node, savedRelative[i]));
+    centreY(); // flush layout while transitions are still off, then give the page its own transition back
+    relativeNodes.forEach((node, i) => put(node, savedRelativeTransitions[i]));
+    const relativeDisplacementY = withRelative - withoutRelative;
+
     const layout = {
       width: rect.width,
       height: rect.height,
@@ -177,6 +212,7 @@ export async function collectState(page, id) {
       excursionDown,
       excursionUp,
       transformDisplacementY,
+      relativeDisplacementY,
       reachable,
       ...layout,
     };
@@ -209,8 +245,14 @@ export function renderedViolations(state) {
   // edge = +, past its top edge = -) and the signed transform net must together stay within the bound, so 40px of layout
   // excursion + 40px of transform in the same direction (80px) fails while +40 layout with -40 transform nets out. Both
   // directions of excursion are judged (a box can overflow both edges), and unmeasurable values fail closed.
-  const combinedDown = state.excursionDown + state.transformDisplacementY;
-  const combinedUp = -state.excursionUp + state.transformDisplacementY;
+  // ff11: the layout side is the larger of the past-edge excursion and the relative-offset drift (exact net of
+  // top/bottom/inset-block on position:relative ancestors): a relative offset inside a taller ancestor's slack
+  // registers no excursion, but it is still displacement of the opener from its intended position, and the static
+  // guard already bounds such offsets cumulatively. Math.max with a NaN side stays NaN, so unmeasurable fails closed.
+  const layoutDown = Math.max(state.excursionDown, Math.max(0, state.relativeDisplacementY));
+  const layoutUp = Math.max(state.excursionUp, Math.max(0, -state.relativeDisplacementY));
+  const combinedDown = layoutDown + state.transformDisplacementY;
+  const combinedUp = -layoutUp + state.transformDisplacementY;
   if (!(Math.abs(combinedDown) <= CONTAINER_TOLERANCE_PX + DISPLACEMENT_EPSILON_PX && Math.abs(combinedUp) <= CONTAINER_TOLERANCE_PX + DISPLACEMENT_EPSILON_PX)) {
     found.push(`combined layout excursion + transform displacement (${combinedDown}px down / ${combinedUp}px up) exceeds ${CONTAINER_TOLERANCE_PX}px (unmeasurable fails closed)`);
   }

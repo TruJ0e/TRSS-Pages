@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
-import { KNOWN_CSS_PROPERTIES } from "./lib/known-css-properties.mjs";
+import { FUTURE_CSS_PROPERTIES, KNOWN_CSS_PROPERTIES } from "./lib/known-css-properties.mjs";
 
 const ROOT = process.cwd();
 const chapter = (...parts) => path.join(ROOT, "general-psychology", "chapter-1", ...parts);
@@ -773,8 +773,12 @@ const OFFSET_PROPS = new Set(["translate", "top", "bottom", "inset", "inset-bloc
 // like its plain spelling; a decoded known property (col\6fr -> color) or custom property (--x) is ordinary; a
 // decoded name with non-identifier characters (U+FFFD, non-ASCII: content-vis\69bility) is malformed, and an
 // identifier the browser does not know is unknown - both fail closed.
+// ff11: a decoded FUTURE property (real spec/draft name the validating Chromium does not support yet, e.g.
+// wind\6fw-drag -> window-drag) is ordinary for the same reason a known one is: today's browser ignores the
+// declaration, and a future browser applies an ordinary non-guarded property. The partition is re-validated in
+// tests/phone-rendered-guard.test.mjs (KNOWN all browser-real; FUTURE disjoint and well-formed).
 function escapedPropertyProblem(prop) {
-  if (GUARDED_PROPS.has(prop) || KNOWN_CSS_PROPERTIES.has(prop) || /^--./.test(prop)) return null;
+  if (GUARDED_PROPS.has(prop) || KNOWN_CSS_PROPERTIES.has(prop) || FUTURE_CSS_PROPERTIES.has(prop) || /^--./.test(prop)) return null;
   return /^-?[a-z][a-z0-9-]*$/.test(prop) ? "an unknown property after decoding" : "a malformed property name after decoding";
 }
 
@@ -1005,6 +1009,9 @@ test("FF8-4 escaped ordinary properties decode and pass; malformed/unknown escap
   for (const decls of [
     "col\\6fr:red", "backgroun\\64:red", "backgroun\\64-color:red", "col\\6fr: #fff; min-height:44px", "min-h\\65ight:44px",
     "font-siz\\65:1rem", "\\63olor:red", "--my\\2dvar:1", "-webkit-box-sh\\61 dow:none", "display:flex; col\\6fr:red; opacity:1",
+    // ff11: escaped FUTURE properties (real spec/draft names the validating Chromium does not support yet) decode
+    // to ordinary properties and pass; the partition itself is re-validated in phone-rendered-guard.test.mjs.
+    "wind\\6fw-drag:none", "text-\\66it:1", "scroll-axis-\\6cock:none", "rul\\65-color:red",
   ]) {
     assert.deepEqual(hidingViolations(decls), [], `guard must pass for { ${decls} }`);
   }
