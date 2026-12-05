@@ -77,7 +77,8 @@ function parseRules(block) {
       decls[part.slice(0, idx).trim().toLowerCase()] = part.slice(idx + 1).replace(/!important/i, "").trim().toLowerCase();
     }
     rules.push({
-      selectors: selectorText.split(",").map((s) => s.trim()).filter(Boolean),
+      // Top-level commas only: ":has(.a, .b)" / ":is(.a, .b)" must not be split into broken selectors.
+      selectors: splitTopLevelCommas(selectorText).filter(Boolean),
       body: match[2],
       decls,
     });
@@ -89,9 +90,60 @@ const OPENER_SELECTOR = /\.fsr-open-study|\.cram-open-study|\.fsr-open-btn|\.cra
 // Shuffle/Reset (display:none) and the swipe-replaced Prev/Next bar are intentionally hidden on phones.
 const INTENTIONALLY_HIDDEN = /#shuffleBtn|#resetBtn|\.nav-buttons/;
 
+// ff8 (FF8-6): the intentional-hide exclusion applies only to selectors whose SUBJECT (the element the rule
+// actually styles = the last compound selector) is an intentionally hidden element. A hidden class that only
+// appears in a context position (".workspace-actions:has(.nav-buttons)", ".workspace-actions:not(#shuffleBtn)",
+// "[data-x~=nav-buttons] ..." ) does not exclude the rule, so ancestor-targeting rules stay guarded.
+// Backslash-escaped characters are skipped, so an escaped space never splits a compound.
+function subjectCompound(selector) {
+  let depth = 0;
+  let compound = "";
+  for (let i = 0; i < selector.length; i += 1) {
+    const ch = selector[i];
+    if (ch === "\\") {
+      compound += ch + (selector[i + 1] || "");
+      i += 1;
+    } else if (ch === "(" || ch === "[") {
+      depth += 1;
+      compound += ch;
+    } else if (ch === ")" || ch === "]") {
+      depth -= 1;
+      compound += ch;
+    } else if (depth === 0 && /[\s>+~]/.test(ch)) {
+      if (compound) compound = ""; // combinator: what follows is the new subject
+    } else {
+      compound += ch;
+    }
+  }
+  return compound;
+}
+
+// Remove everything in the subject compound that does not select the subject itself: attribute selectors and
+// the arguments of :has()/:not()/:is()/:where() (balanced parentheses). Context in :is()/:where() is dropped too,
+// which can only keep MORE rules guarded (fail closed).
+function subjectOnly(compound) {
+  let text = compound.replace(/\[[^\]]*\]/g, "");
+  for (;;) {
+    const m = /:(?:has|not|is|where|matches|-webkit-any)\(/i.exec(text);
+    if (!m) return text;
+    let depth = 0;
+    let end = -1;
+    for (let j = m.index + m[0].length - 1; j < text.length; j += 1) {
+      if (text[j] === "(") depth += 1;
+      else if (text[j] === ")" && --depth === 0) {
+        end = j;
+        break;
+      }
+    }
+    text = text.slice(0, m.index) + (end < 0 ? "" : text.slice(end + 1));
+  }
+}
+
+const targetsIntentionallyHidden = (selector) => INTENTIONALLY_HIDDEN.test(subjectOnly(subjectCompound(selector)));
+
 function openerRules(block) {
   return parseRules(block)
-    .map((rule) => ({ ...rule, selectors: rule.selectors.filter((s) => OPENER_SELECTOR.test(s) && !INTENTIONALLY_HIDDEN.test(s)) }))
+    .map((rule) => ({ ...rule, selectors: rule.selectors.filter((s) => OPENER_SELECTOR.test(s) && !targetsIntentionallyHidden(s)) }))
     .filter((rule) => rule.selectors.length > 0);
 }
 
@@ -130,6 +182,7 @@ function declarationList(body) {
       if (idx < 0) return null;
       return {
         prop: decodeCssEscapes(part.slice(0, idx).trim()).toLowerCase(),
+        rawProp: part.slice(0, idx).trim(),
         escapedProp: part.slice(0, idx).includes("\\"),
         value: part.slice(idx + 1).replace(/!\s*important\s*$/i, "").trim().toLowerCase(),
       };
@@ -256,15 +309,76 @@ function exactDeterminant2(a, b, c, d) {
   return left - right;
 }
 
-// matrix(a,b,c,d,tx,ty) / matrix3d(16 args): the 2D linear part (a,b,c,d / m11,m12,m21,m22) must be provably
-// numeric with a non-zero determinant; zero determinant collapses the opener to a line or point.
+// ff8 (FF8-5): exact determinant of an n x n matrix of plain number tokens (n = 4 for matrix3d). Every entry is
+// scaled to a common power of ten (BigInt, no rounding) and the determinant is computed with the fraction-free
+// Bareiss algorithm, so "is it exactly zero" is decided without floating point. Returns a BigInt determinant of
+// the scaled matrix (zero iff the real determinant is zero), or null if any entry is unprovable (var(), calc()...).
+function exactDeterminantN(rows) {
+  const n = rows.length;
+  const decimals = rows.map((row) => row.map(exactDecimal));
+  if (decimals.some((row) => row.length !== n || row.some((cell) => !cell))) return null;
+  const common = decimals.reduce((max, row) => Math.max(max, ...row.map((cell) => cell.scale)), 0);
+  const m = decimals.map((row) => row.map((cell) => cell.int * 10n ** BigInt(common - cell.scale)));
+  let sign = 1n;
+  let prev = 1n;
+  for (let k = 0; k < n - 1; k += 1) {
+    if (m[k][k] === 0n) {
+      const swap = m.findIndex((row, i) => i > k && row[k] !== 0n);
+      if (swap < 0) return 0n;
+      [m[k], m[swap]] = [m[swap], m[k]];
+      sign = -sign;
+    }
+    for (let i = k + 1; i < n; i += 1) {
+      for (let j = k + 1; j < n; j += 1) m[i][j] = (m[i][j] * m[k][k] - m[i][k] * m[k][j]) / prev;
+    }
+    prev = m[k][k];
+  }
+  return sign * m[n - 1][n - 1];
+}
+
+// ff8 (FF8-1): bounded displacement. The opener must stay where the layout put it: a transform that moves it
+// more than MAX_TRANSLATE_PX away (px; % of its own box; em/rem at 16px) is not "ordinary scrolling" - it parks the
+// opener outside its container where Playwright's auto-scroll (and a thumb) would have to chase it. Only plain
+// px / % / em / rem lengths (and a bare 0) are provable; vh/vw, calc(), var() and anything else fail closed.
+// The rendered layer enforces the same bound (MAX_DISPLACEMENT_PX = 100 in phone-rendered-viewport.test.mjs).
+const MAX_TRANSLATE_PX = 100;
+function boundedLength(token) {
+  const parsed = token === undefined ? null : parseNumeric(token);
+  if (parsed === null) return false;
+  if (parsed.n === 0 && parsed.unit === "") return true;
+  if (parsed.unit === "px" || parsed.unit === "%") return Math.abs(parsed.n) <= MAX_TRANSLATE_PX;
+  if (parsed.unit === "em" || parsed.unit === "rem") return Math.abs(parsed.n) * 16 <= MAX_TRANSLATE_PX;
+  return false;
+}
+// Unitless matrix translation entries (px) must be plain numbers within the same bound.
+const boundedMatrixOffset = (token) => {
+  const d = exactDecimal(token);
+  return d !== null && Math.abs(Number(d.int) / 10 ** d.scale) <= MAX_TRANSLATE_PX;
+};
+
+// matrix(a,b,c,d,tx,ty) / matrix3d(16 args): every entry must be plain numeric (unprovable otherwise); the 2D
+// linear part (a,b,c,d / m11,m12,m21,m22) and, for matrix3d, the COMPLETE 4x4 determinant must be exactly non-zero
+// (zero collapses the opener to a line/point or makes the transform non-invertible, which suppresses rendering);
+// the translation entries must stay within MAX_TRANSLATE_PX.
 function matrixViolation(name, args) {
   const want = name === "matrix" ? 6 : 16;
   if (args.length !== want) return `transform:${name}() needs ${want} arguments (unprovable)`;
+  const shown = `transform:${name}(${args.join(",")})`;
+  if (args.some((arg) => exactDecimal(arg) === null)) return `${shown} is not plain numeric (unprovable)`;
   const linear = name === "matrix" ? [args[0], args[1], args[2], args[3]] : [args[0], args[1], args[4], args[5]];
-  const det = exactDeterminant2(...linear);
-  if (det === null) return `transform:${name}(${args.join(",")}) linear part is not plain numeric (unprovable)`;
-  return det === 0n ? `transform:${name}(${args.join(",")}) has determinant 0 and collapses the opener` : null;
+  if (exactDeterminant2(...linear) === 0n) return `${shown} has 2D linear determinant 0 and collapses the opener`;
+  if (name === "matrix3d") {
+    const rows = [0, 1, 2, 3].map((r) => args.slice(r * 4, r * 4 + 4));
+    if (exactDeterminantN(rows) === 0n) return `${shown} has full 4x4 determinant 0 (non-invertible transform)`;
+  }
+  const offsets = name === "matrix" ? [args[4], args[5]] : [args[12], args[13], args[14]];
+  if (!offsets.every(boundedMatrixOffset)) return `${shown} displaces the opener by more than ${MAX_TRANSLATE_PX}px`;
+  return null;
+}
+
+// translate / translate3d / translateX|Y|Z function arguments and the translate property tokens.
+function translateViolation(label, tokens) {
+  return tokens.every(boundedLength) ? null : `${label} displaces the opener by more than ${MAX_TRANSLATE_PX}px (or cannot be bounded)`;
 }
 
 // transform/scale: every scale axis must be provably non-zero; matrix/matrix3d must have a non-zero determinant.
@@ -272,6 +386,11 @@ function scaleViolation(prop, value) {
   const terms = readTerms(value);
   if (terms === null) return `${prop}:${value} has unbalanced parentheses (unprovable)`;
   if (terms.length === 1 && terms[0].args === null && ["none", "initial", "unset"].includes(terms[0].name)) return null; // name is escape-decoded
+  if (prop === "translate") {
+    // translate: <x> [<y> [<z>]]; every token is a bounded length.
+    const ok = terms.length >= 1 && terms.length <= 3 && terms.every((term) => term.args === null && boundedLength(term.text));
+    return ok ? null : `translate:${value} displaces the opener by more than ${MAX_TRANSLATE_PX}px (or cannot be bounded)`;
+  }
   if (prop === "scale") {
     // scale: <x> [<y> [<z>]]; x and y are the visible axes.
     const ok = terms.length >= 1 && terms.length <= 3 && terms.slice(0, 2).every((term) => provablyNonzeroScale(term.text));
@@ -285,6 +404,9 @@ function scaleViolation(prop, value) {
     else if (name === "scalex" || name === "scaley") axes = [args[0]];
     else if (name === "matrix" || name === "matrix3d") {
       const problem = matrixViolation(name, args);
+      if (problem) return problem;
+    } else if (name === "translate" || name === "translatex" || name === "translatey" || name === "translatez" || name === "translate3d") {
+      const problem = translateViolation(`transform:${text}`, args);
       if (problem) return problem;
     } else if (name === "var" || name === "calc" || name === "") return `transform:${value} cannot be proven to keep the opener`;
     if (axes && !axes.every(provablyNonzeroScale)) return `transform:${value} scales the opener to nothing or cannot be proven non-zero`;
@@ -304,6 +426,9 @@ function filterViolation(value) {
   if (isResetKeyword(value)) return null;
   const decoded = decodeCssEscapes(value).toLowerCase();
   if (/(?:var|calc)\(/.test(decoded)) return `filter:${value} is unresolved (var()/calc())`;
+  // ff8 (FF8-2): url() references an SVG filter this suite cannot resolve (it can hide, collapse or recolor the
+  // opener, or point at a missing/late target); fail closed exactly like mask url().
+  if (/url\(/.test(decoded)) return `filter:${value} references an unresolvable url() filter`;
   const terms = readTerms(value);
   if (terms === null) return `filter:${value} has unbalanced parentheses (unprovable)`;
   if (terms.some((term) => term.args === null)) return `filter:${value} is an unresolved keyword`;
@@ -328,21 +453,37 @@ function contentVisibilityViolation(value) {
 }
 
 const GUARDED_PROPS = new Set([
-  "opacity", "clip-path", "-webkit-clip-path", "transform", "-webkit-transform", "scale", "filter", "-webkit-filter",
+  "opacity", "clip-path", "-webkit-clip-path", "transform", "-webkit-transform", "scale", "translate", "filter", "-webkit-filter",
   "mask", "mask-image", "-webkit-mask", "-webkit-mask-image", "content-visibility",
 ]);
+
+// ff8 (FF8-4): property-name policy, kept SEPARATE from reachability (hidingViolations).
+//  * Escapes are decoded exactly like a browser (greedy 1-6 hex digits, one optional whitespace terminator), so a
+//    valid escaped name is judged by its decoded property: \63ontent-visibility, m\61sk-image and
+//    content-vis\69 bility are guarded properties (killed by hidingViolations), while col\6fr / backgroun\64
+//    decode to the ordinary properties color / background and are plain unguarded declarations (PASS).
+//  * A name that decodes to something that is not a known property (e.g. content-vis\69bility, where the greedy
+//    hex run "69b" swallows the "b" and the browser sees the unknown "content-visU+069Bility") is inert to the
+//    browser but is an obfuscation/typo signal. That is a malformed/unknown-property policy violation reported
+//    by unknownEscapedProps(), NOT a reachability finding. Known = guarded properties plus every property the
+//    shipped stylesheet itself declares; unescaped unknown names are ignored (browsers drop them silently).
+const KNOWN_PROPS = new Set(GUARDED_PROPS);
+for (const rule of parseRules(css)) for (const { prop } of declarationList(rule.body)) KNOWN_PROPS.add(prop);
+
+function unknownEscapedProps(body) {
+  return declarationList(body)
+    .filter(({ prop, escapedProp }) => escapedProp && !KNOWN_PROPS.has(prop))
+    .map(({ rawProp, prop }) => `${rawProp} decodes to "${prop}", which is not a known property (malformed or unknown escaped property name)`);
+}
 
 // All value-level "present but invisible" violations in one opener rule body.
 function hidingViolations(body) {
   const found = [];
-  for (const { prop, value, escapedProp } of declarationList(body)) {
+  for (const { prop, value } of declarationList(body)) {
     let problem = null;
-    // An escaped property name that does not decode to a guarded property (e.g. content-vis\69bility, where \69b is
-    // greedy hex) cannot be proven harmless, so it fails closed.
-    if (escapedProp && !GUARDED_PROPS.has(prop)) found.push(`${prop}:${value} uses an escaped property name that cannot be resolved (unprovable)`);
     if (prop === "opacity") problem = opacityViolation(value);
     else if (prop === "clip-path" || prop === "-webkit-clip-path") problem = clipPathViolation(value);
-    else if (prop === "transform" || prop === "-webkit-transform" || prop === "scale") problem = scaleViolation(prop, value);
+    else if (prop === "transform" || prop === "-webkit-transform" || prop === "scale" || prop === "translate") problem = scaleViolation(prop, value);
     else if (prop === "filter" || prop === "-webkit-filter") problem = filterViolation(value);
     else if (prop === "mask" || prop === "mask-image" || prop === "-webkit-mask" || prop === "-webkit-mask-image") problem = maskViolation(prop, value);
     else if (prop === "content-visibility") problem = contentVisibilityViolation(value);
@@ -351,8 +492,12 @@ function hidingViolations(body) {
   return found;
 }
 
-test("guard self-test: hiding mutations fail, clean opener declarations pass", () => {
-  const hides = [
+// Full declaration policy for an opener rule body: reachability (hidingViolations) plus the separate
+// malformed/unknown escaped-property policy (unknownEscapedProps).
+const declarationViolations = (body) => [...hidingViolations(body), ...unknownEscapedProps(body)];
+
+test("guard self-test: hiding mutations fail, clean opener declarations pass", (t) => {
+  const hidesCore = [
     "opacity:0", "opacity: 0.0", "opacity:0.01", "opacity:0.01 !important", "opacity: .5",
     "opacity:0.5 !important", "opacity:0 !important", "opacity: 1%", "opacity:var(--x)",
     "display:flex; opacity:0.01",
@@ -395,14 +540,42 @@ test("guard self-test: hiding mutations fail, clean opener declarations pass", (
     // ff6 FILTER UNRESOLVED: var()/calc() anywhere, inherit and other keywords fail closed.
     "filter:var(--x)", "-webkit-filter:var(--x)", "filter:inherit", "filter:var(--x, opacity(1))", "filter:blur(calc(0px))",
     "filter:revert", "filter:v\\61r(--x)", "-webkit-filter:inherit", "filter:blur(1px) var(--x)",
+  ];
+  const hidesCv = [
     // ff7 CONTENT-VISIBILITY: hidden, unresolved var()/calc(), inherit/revert, escaped keyword and escaped property fail closed.
+    // (ff8 FF8-4: the former fixture content-vis\69bility consumed THREE hex digits and was never content-visibility;
+    // it moved to the malformed-property policy test and the true escape content-vis\69 bility is the guarded fixture.)
     "content-visibility:hidden", "content-visibility:var(--cv)", "content-visibility:calc(var(--cv))", "content-visibility:inherit",
-    "content-visibility:h\\69dden", "content-vis\\69bility:hidden", "content-vis\\69 bility:hidden", "content-visibility:HIDDEN !important",
+    "content-visibility:h\\69dden", "content-vis\\69 bility:hidden", "\\63ontent-visibility:hidden", "content-visibility:HIDDEN !important",
     "content-visibility:var(--cv, visible)", "content-visibility:revert", "content-visibility:revert-layer",
     "content-visibility:visible(", "content-visibility:bogus", "content-visibility:v\\61r(--cv)",
   ];
-  for (const decls of hides) {
-    assert.ok(hidingViolations(decls).length > 0, `guard must fail for { ${decls} }`);
+  const hidesFf8 = [
+    // FF8-1: bounded displacement (px/%/em/rem only, <= 100px-equivalent); +/-10000px and unboundable lengths fail.
+    "transform:translateY(10000px)", "transform:translate(0px,10000px)", "transform:translate(0px, 10000px)",
+    "-webkit-transform:translateY(10000px)", "transform:translate3d(0,10000px,0)", "transform:translateY(-10000px)",
+    "transform:translateX(10000px)", "transform:translateY(101px)", "transform:translateY(100vh)",
+    "transform:translateY(calc(10000px))", "transform:translateY(var(--y))", "transform:translateZ(10000px)",
+    "transform:translateY(1000em)", "transform:tran\\73late(0,10000px)", "translate:0 10000px", "translate:10000px",
+    "translate:var(--t)", "translate:calc(10000px)", "transform:matrix(1,0,0,1,0,10000)", "transform:matrix(1,0,0,1,10000,0)",
+    "transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,10000,0,1)", "transform:matrix(1,0,0,1,var(--x),0)",
+    // FF8-2: url() filters are unresolvable and fail closed like mask url().
+    "filter:url(#hide)", "-webkit-filter:url(#hide)", "filter:url('#hide')", "filter:blur(0) url(#hide)", "filter:\\75rl(#hide)",
+    "filter:url(#a) opacity(1)",
+    // FF8-4: escaped guarded properties stay killed (valid escapes decode to the real property).
+    "m\\61sk-image:linear-gradient(transparent,transparent)", "\\63ontent-visibility:var(--cv)", "\\6fpacity:0",
+    "-webkit-m\\61sk-image:url(#x)",
+    // FF8-5: complete 4x4 determinant; upper-left 2x2 is invertible in every one of these.
+    "transform:matrix3d(1,0,0,0,0,1,0,0,0,0,0,0,0,0,0,1)", "-webkit-transform:matrix3d(1,0,0,0,0,1,0,0,0,0,0,0,0,0,0,1)",
+    "transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0)", "transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,1,0,0,0)",
+    "transform:matrix3d(1,0,0,0,0,1,0,0,0,0,0.5,0.25,0,0,2,1)", "transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,var(--z),1)",
+  ];
+  const hideGroups = { core: hidesCore, "content-visibility": hidesCv, ff8: hidesFf8 };
+  for (const [group, list] of Object.entries(hideGroups)) {
+    for (const decls of list) {
+      assert.ok(declarationViolations(decls).length > 0, `guard must fail for { ${decls} }`);
+    }
+    t.diagnostic(`static hides killed [${group}]: ${list.length}/${list.length}`);
   }
   const clean = [
     "display:flex", "opacity:1", "opacity: 1.0 !important", "opacity:100%", "opacity:1 !important",
@@ -426,10 +599,87 @@ test("guard self-test: hiding mutations fail, clean opener declarations pass", (
     // ff7: provably non-hiding content-visibility keywords (auto renders near-viewport content).
     "content-visibility:visible", "content-visibility:auto", "content-visibility:none", "content-visibility:initial",
     "content-visibility:unset", "content-visibility:v\\69sible", "content-visibility:visible !important",
+    // ff8 FF8-4: valid escapes of ordinary (unguarded) properties decode to color/background/display/overflow and pass.
+    "col\\6fr:red", "backgroun\\64:red", "\\64isplay:flex", "\\6fverflow:visible", "\\63olor:red",
+    // ff8 FF8-1: ordinary small displacement stays clean; bare 0, %, em/rem and unitless matrix offsets within 100px.
+    "transform:translateY(10px)", "transform:translate(-50%,-50%)", "transform:translateX(100px)", "transform:translateY(-2px)",
+    "transform:translateY(1rem)", "transform:translate(0,0)", "transform:translate3d(0,4px,0)", "translate:0 4px", "translate:none",
+    "transform:matrix(1,0,0,1,0,2)", "transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,4,0,1)",
+    // ff8 FF8-5: ordinary 3D Z-rotation / non-singular matrix3d (full determinant non-zero) stays clean.
+    "transform:matrix3d(0.866,0.5,0,0,-0.5,0.866,0,0,0,0,1,0,0,0,0,1)", "transform:matrix3d(2,0,0,0,0,0.5,0,0,0,0,3,0,0,0,0,1)",
+    "transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)", "transform:matrix3d(0,1,0,0,-1,0,0,0,0,0,1,0,0,0,0,1)",
   ];
   for (const decls of clean) {
-    assert.deepEqual(hidingViolations(decls), [], `guard must pass for { ${decls} }`);
+    assert.deepEqual(declarationViolations(decls), [], `guard must pass for { ${decls} }`);
   }
+  t.diagnostic(`static cleans passed: ${clean.length}/${clean.length}`);
+});
+
+test("ff8 FF8-4: exact decimal escape decoding, valid-decoded vs malformed/unknown property policy", () => {
+  // Decoder facts: greedy hex, single whitespace terminator.
+  assert.equal(decodeCssEscapes("col\\6fr"), "color");
+  assert.equal(decodeCssEscapes("backgroun\\64"), "background");
+  assert.equal(decodeCssEscapes("\\63ontent-visibility"), "content-visibility");
+  assert.equal(decodeCssEscapes("m\\61sk-image"), "mask-image");
+  assert.equal(decodeCssEscapes("content-vis\\69 bility"), "content-visibility");
+  assert.equal(decodeCssEscapes("content-vis\\69bility"), "content-vis\u069bility", "\\69b is ONE escape (U+069B)");
+  // Valid-decoded unguarded properties: no reachability finding, no policy finding (diagnostic names the real property).
+  for (const body of ["col\\6fr:red", "backgroun\\64:red"]) {
+    assert.deepEqual(hidingViolations(body), []);
+    assert.deepEqual(unknownEscapedProps(body), []);
+  }
+  // Valid-decoded guarded properties: reachability kills them, and no "unknown property" noise.
+  for (const body of ["m\\61sk-image:linear-gradient(transparent,transparent)", "content-vis\\69 bility:hidden", "\\63ontent-visibility:hidden"]) {
+    assert.ok(hidingViolations(body).length > 0, `${body} must be a reachability finding`);
+    assert.deepEqual(unknownEscapedProps(body), [], `${body} decodes to a known property`);
+  }
+  // Malformed/unknown policy (separate from reachability): content-vis\69bility is not content-visibility, so it is
+  // NOT a reachability finding, but an escaped name that decodes to an unknown property is rejected by policy.
+  const malformed = "content-vis\\69bility:hidden";
+  assert.deepEqual(hidingViolations(malformed), [], "malformed name is not a reachability finding");
+  const policy = unknownEscapedProps(malformed);
+  assert.equal(policy.length, 1);
+  assert.match(policy[0], /not a known property/);
+  assert.match(policy[0], /content-vis\u069bility/, "diagnostic shows the real decoded name");
+  assert.ok(declarationViolations(malformed).length > 0, "combined policy rejects the malformed escaped property");
+  // Unescaped unknown names are inert and ignored (browsers drop them); only escapes are suspicious.
+  assert.deepEqual(declarationViolations("opacty:0"), []);
+});
+
+test("ff8 FF8-6: intentional-hide exclusion applies to the selected subject only", () => {
+  const subjectHidden = [
+    "#flashcardsWorkspace .workspace-actions .nav-buttons", ".header-actions #shuffleBtn", ".header-actions #resetBtn",
+    "#shuffleBtn", ".nav-buttons", ".workspace-actions > .nav-buttons", ".nav-buttons::before", ".header-actions   #resetBtn",
+  ];
+  for (const selector of subjectHidden) assert.ok(targetsIntentionallyHidden(selector), `${selector} targets a hidden element`);
+  const subjectNotHidden = [
+    ".workspace-actions:has(.nav-buttons)", ".header-actions:has(#shuffleBtn)", ".workspace-actions:not(.nav-buttons)",
+    ".workspace-actions:is(.nav-buttons, #resetBtn)", ".header-actions[data-x~='#shuffleBtn']", ".nav-buttons .fsr-open-study",
+    ".nav-buttons ~ .workspace-actions", "#flashcardsWorkspace .workspace-actions .fsr-open-study", ".header-actions .cram-open-study",
+  ];
+  for (const selector of subjectNotHidden) assert.ok(!targetsIntentionallyHidden(selector), `${selector} does not target a hidden element`);
+
+  // Production-shaped mobile block: the legitimate hidden-element rules stay excluded, nothing else does.
+  const production = ".header-actions #shuffleBtn,.header-actions #resetBtn{display:none;}#flashcardsWorkspace .workspace-actions .nav-buttons{display:none;}";
+  assert.equal(openerRules(production).length, 0);
+
+  // Counterexample from seat3: near-transparent ancestor of an intentionally hidden element.
+  const mutants = [
+    ".workspace-actions:has(.nav-buttons){opacity:0.001!important}",
+    ".workspace-actions:has(.nav-buttons){opacity:0}",
+    ".header-actions:has(#shuffleBtn){opacity:0.001 !important}",
+    ".workspace-actions:not(.nav-buttons){filter:url(#hide)}",
+    ".workspace-actions:has(.nav-buttons, #resetBtn){transform:translateY(10000px)}",
+  ];
+  for (const css of mutants) {
+    const rules = openerRules(css);
+    assert.equal(rules.length, 1, `${css} must stay guarded (selector exclusion must not swallow it)`);
+    assert.ok(declarationViolations(rules[0].body).length > 0, `${css} must produce a violation`);
+  }
+  // D6 (static): effective ancestor display:none is still caught by the display:none / hidden guards.
+  const ancestorGone = openerRules(".workspace-actions:has(.nav-buttons){display:none}");
+  assert.equal(ancestorGone.length, 1);
+  assert.match(ancestorGone[0].body, /display\s*:\s*none/i);
 });
 
 test("mobile opener rules never hide or disable the openers (visibility/opacity/pointer-events/display)", () => {
@@ -437,7 +687,7 @@ test("mobile opener rules never hide or disable the openers (visibility/opacity/
   assert.ok(rules.length >= 3, "expected mobile rules covering header-actions and the fullscreen opener");
   for (const rule of rules) {
     const where = rule.selectors.join(", ");
-    assert.deepEqual(hidingViolations(rule.body), [], `${where}: value-level hiding (opacity/clip-path/scale/filter)`);
+    assert.deepEqual(declarationViolations(rule.body), [], `${where}: value-level hiding (opacity/clip-path/scale/translate/filter) or malformed escaped property`);
     assert.doesNotMatch(rule.body, /visibility\s*:\s*(?:hidden|collapse)/i, `${where}: visibility:hidden hides the opener`);
     assert.doesNotMatch(rule.body, /opacity\s*:\s*0(?:\.0+)?\s*(?:!important\s*)?(?:;|$)/i, `${where}: opacity:0 hides the opener`);
     assert.doesNotMatch(rule.body, /pointer-events\s*:\s*none/i, `${where}: pointer-events:none makes the opener untappable`);
@@ -450,7 +700,7 @@ test("mobile opener rules never hide or disable the openers (visibility/opacity/
 test("mobile openers keep a tappable size (min-height >= 36px or equivalent vertical padding)", () => {
   const rules = parseRules(mobileBlock(css));
   for (const cls of [".cram-open-study", ".fsr-open-study"]) {
-    const matching = rules.filter((rule) => rule.selectors.some((s) => s.includes(cls) && !INTENTIONALLY_HIDDEN.test(s)));
+    const matching = rules.filter((rule) => rule.selectors.some((s) => s.includes(cls) && !targetsIntentionallyHidden(s)));
     assert.ok(matching.length > 0, `${cls} needs an explicit mobile rule`);
     const tappable = matching.some((rule) => {
       const minHeight = px(rule.decls["min-height"]);
