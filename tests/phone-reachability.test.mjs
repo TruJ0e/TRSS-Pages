@@ -100,11 +100,149 @@ const px = (value) => {
   return m ? Number(m[1]) : null;
 };
 
+// ---------------------------------------------------------------------------
+// PR #6 fix-forward 4 (seat3 E2): value-level "invisible but present" guards.
+// The regex guards above miss near-hidden values (opacity:0.01, clip-path:inset(100%)),
+// so every declaration on an opener rule is parsed and judged by value.
+// ---------------------------------------------------------------------------
+
+// Every declaration in a rule body, in order (no last-wins collapsing), !important stripped.
+function declarationList(body) {
+  return body
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .split(";")
+    .map((part) => {
+      const idx = part.indexOf(":");
+      if (idx < 0) return null;
+      return {
+        prop: part.slice(0, idx).trim().toLowerCase(),
+        value: part.slice(idx + 1).replace(/!\s*important\s*$/i, "").trim().toLowerCase(),
+      };
+    })
+    .filter((decl) => decl && decl.prop);
+}
+
+// "0", "0.0", ".5", "50%", "10px" -> { n, unit }; anything else (var(), calc(), keywords) -> null.
+function parseNumeric(token) {
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(%|[a-z]+)?$/.exec(String(token).trim());
+  return m ? { n: Number(m[1]), unit: m[2] || "" } : null;
+}
+// Opacity-like factor in [0, 1+]: plain number or percentage. null = not provably numeric.
+function opacityFactor(token) {
+  const parsed = parseNumeric(token);
+  if (!parsed) return null;
+  if (parsed.unit === "%") return parsed.n / 100;
+  return parsed.unit === "" ? parsed.n : null;
+}
+const isZeroLength = (token) => {
+  const parsed = parseNumeric(token);
+  return parsed !== null && parsed.n === 0;
+};
+
+// opacity: absent or >= 1 only. Any value < 1 (0, 0.0, 0.01, 0.5, 1%...) or one we cannot
+// prove opaque (var(), calc(), inherit...) fails closed.
+function opacityViolation(value) {
+  if (value === "initial" || value === "unset") return null;
+  const factor = opacityFactor(value);
+  return factor !== null && factor >= 1 ? null : `opacity:${value} can hide the opener`;
+}
+
+// clip-path: none, or a zero-clip inset(0...) only. Every other basic shape, url(), path() or
+// non-zero inset is a (potential) full clip and fails closed.
+function clipPathViolation(value) {
+  if (value === "none" || value === "initial" || value === "unset") return null;
+  const inset = /^inset\(\s*([^)]*?)\s*\)$/.exec(value);
+  if (inset) {
+    const offsets = inset[1].split(/\s+round\s+/)[0].split(/\s+/).filter(Boolean);
+    if (offsets.length >= 1 && offsets.length <= 4 && offsets.every(isZeroLength)) return null;
+  }
+  return `clip-path:${value} can clip the opener away`;
+}
+
+// transform/scale: no zero scale factor on either visible axis.
+function scaleViolation(prop, value) {
+  const zero = (token) => {
+    const parsed = parseNumeric(token);
+    return parsed !== null && parsed.n === 0;
+  };
+  if (prop === "scale") {
+    const [x, y] = value.split(/\s+/);
+    return zero(x) || (y !== undefined && zero(y)) ? `scale:${value} collapses the opener` : null;
+  }
+  for (const fn of value.matchAll(/([a-z0-9]+)\(([^()]*)\)/g)) {
+    const name = fn[1];
+    const args = fn[2].split(",").map((arg) => arg.trim());
+    let axes = null;
+    if (name === "scale") axes = [args[0], args[1] ?? args[0]];
+    else if (name === "scale3d") axes = [args[0], args[1]];
+    else if (name === "scalex") axes = [args[0]];
+    else if (name === "scaley") axes = [args[0]];
+    if (axes && axes.some(zero)) return `transform:${value} scales the opener to nothing`;
+  }
+  return null;
+}
+
+// filter: any opacity() stage below 1 (alone or inside a filter chain) fades the opener out.
+function filterViolation(value) {
+  for (const stage of value.matchAll(/opacity\(\s*([^)]*)\)/g)) {
+    const factor = opacityFactor(stage[1]);
+    if (factor === null || factor < 1) return `filter:${value} fades the opener out`;
+  }
+  return null;
+}
+
+// All value-level "present but invisible" violations in one opener rule body.
+function hidingViolations(body) {
+  const found = [];
+  for (const { prop, value } of declarationList(body)) {
+    let problem = null;
+    if (prop === "opacity") problem = opacityViolation(value);
+    else if (prop === "clip-path" || prop === "-webkit-clip-path") problem = clipPathViolation(value);
+    else if (prop === "transform" || prop === "scale") problem = scaleViolation(prop, value);
+    else if (prop === "filter" || prop === "-webkit-filter") problem = filterViolation(value);
+    if (problem) found.push(problem);
+  }
+  return found;
+}
+
+test("guard self-test: hiding mutations fail, clean opener declarations pass", () => {
+  const hides = [
+    "opacity:0", "opacity: 0.0", "opacity:0.01", "opacity:0.01 !important", "opacity: .5",
+    "opacity:0.5 !important", "opacity:0 !important", "opacity: 1%", "opacity:var(--x)",
+    "display:flex; opacity:0.01",
+    "clip-path:inset(100%)", "clip-path: inset(100% 100% 100% 100%)", "clip-path:inset(50% 50%)",
+    "clip-path:inset(0 0 100% 0)", "clip-path:inset(0 100% 0 0)", "-webkit-clip-path:inset(100%)",
+    "clip-path:circle(0)", "clip-path:circle(0 at 50% 50%)", "clip-path:circle(0%)", "clip-path:ellipse(0 0)",
+    "clip-path:ellipse(0px 0px at 50% 50%)", "clip-path:polygon(0 0, 0 0, 0 0)", "clip-path:polygon(0 0, 100% 0)",
+    "clip-path:url(#gone)", "clip-path:inset(1px)",
+    "transform:scale(0)", "transform: scale(0, 0)", "transform:scale(0.0)", "transform:scaleX(0)",
+    "transform:scaleY(0)", "transform:scale(1, 0)", "transform:scale(0, 1)", "transform:translateY(2px) scale(0)",
+    "transform:scale3d(0, 1, 1)", "scale:0", "scale: 0 1",
+    "filter:opacity(0)", "filter:opacity(0%)", "filter:opacity(0.0)", "filter:blur(1px) opacity(0)",
+    "filter:opacity(0) blur(1px)", "filter:brightness(1) opacity(0.01) contrast(1)", "-webkit-filter:opacity(0)",
+  ];
+  for (const decls of hides) {
+    assert.ok(hidingViolations(decls).length > 0, `guard must fail for { ${decls} }`);
+  }
+  const clean = [
+    "display:flex", "opacity:1", "opacity: 1.0 !important", "opacity:100%", "opacity:1 !important",
+    "clip-path:none", "clip-path:inset(0)", "clip-path: inset(0px 0px 0px 0px)", "clip-path:inset(0% 0)",
+    "clip-path:inset(0 round 8px)", "-webkit-clip-path:none",
+    "transform:none", "transform:scale(1)", "transform:scale(0.98)", "transform:translateY(1px)", "transform:scaleX(1) scaleY(1)",
+    "filter:none", "filter:opacity(1)", "filter:opacity(100%)", "filter:blur(0) drop-shadow(0 1px 2px #000)",
+    "min-height:44px; max-width:100%; opacity:1; filter:none; clip-path:none",
+  ];
+  for (const decls of clean) {
+    assert.deepEqual(hidingViolations(decls), [], `guard must pass for { ${decls} }`);
+  }
+});
+
 test("mobile opener rules never hide or disable the openers (visibility/opacity/pointer-events/display)", () => {
   const rules = openerRules(mobileBlock(css));
   assert.ok(rules.length >= 3, "expected mobile rules covering header-actions and the fullscreen opener");
   for (const rule of rules) {
     const where = rule.selectors.join(", ");
+    assert.deepEqual(hidingViolations(rule.body), [], `${where}: value-level hiding (opacity/clip-path/scale/filter)`);
     assert.doesNotMatch(rule.body, /visibility\s*:\s*(?:hidden|collapse)/i, `${where}: visibility:hidden hides the opener`);
     assert.doesNotMatch(rule.body, /opacity\s*:\s*0(?:\.0+)?\s*(?:!important\s*)?(?:;|$)/i, `${where}: opacity:0 hides the opener`);
     assert.doesNotMatch(rule.body, /pointer-events\s*:\s*none/i, `${where}: pointer-events:none makes the opener untappable`);

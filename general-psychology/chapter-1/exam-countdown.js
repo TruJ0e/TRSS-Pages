@@ -331,6 +331,7 @@
       if (stopped) return;
       generation += 1;
       const id = generation;
+      const isCurrent = () => !stopped && id === generation;
       const probe = startProbe(async (signal) => {
         const response = await fetch(scheduleUrl, {
           cache: "no-cache",
@@ -340,8 +341,17 @@
         if (!response.ok) throw new Error(`schedule HTTP ${response.status}`);
         return response.json();
       }, probeTimeoutMs);
+      // fetch() runs synchronously inside startProbe, so it (or anything it
+      // triggers) may have called refresh()/stop() before this probe was ever
+      // published. If so this probe is already superseded: cancel it instead
+      // of publishing it over the newer active probe (which would orphan that
+      // probe's fetch and deadline timer).
+      if (!isCurrent()) {
+        probe.promise.catch(() => {});
+        probe.cancel();
+        return;
+      }
       activeProbe = probe;
-      const isCurrent = () => !stopped && id === generation;
       try {
         const config = await probe.promise;
         if (!isCurrent()) return;
