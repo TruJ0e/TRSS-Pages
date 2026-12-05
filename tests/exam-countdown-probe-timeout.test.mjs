@@ -242,9 +242,11 @@ test("failure after a successful render clears the stale countdown (fail closed)
 
 test("failure then success: aborted probe hides, next probe recovers and renders", { timeout: 4_000 }, async () => {
   let calls = 0;
+  const signals = [];
   await withBrowser(
     (url, options) => {
       calls += 1;
+      signals.push(options.signal);
       if (calls === 1) return hangUntilAborted(url, options); // init() probe: aborts at deadline
       return Promise.resolve({ ok: true, json: async () => validSchedule() });
     },
@@ -255,6 +257,9 @@ test("failure then success: aborted probe hides, next probe recovers and renders
       assert.equal(mount.hidden, true, "failed probe leaves the countdown hidden");
       await controller.refresh(); // retry
       assert.equal(calls, 2);
+      assert.ok(signals[0] && signals[0].aborted, "first probe's signal timed out");
+      assert.ok(signals[1] && signals[1] !== signals[0], "retry must get a fresh signal");
+      assert.equal(signals[1].aborted, false, "fresh signal must not be pre-aborted");
       assert.equal(mount.hidden, false, "retry must render the countdown");
       assert.ok(mount.children.length > 0, "retry must populate the mount");
       assert.match(mount.attributes["aria-label"], /Exam 2/);

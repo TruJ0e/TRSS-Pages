@@ -11,7 +11,7 @@ import test from "node:test";
 
 const ROOT = process.cwd();
 const CHAPTER_URL = "/general-psychology/chapter-1/";
-const WIDTHS = [360, 390, 767, 768];
+const WIDTHS = [320, 360, 390, 767, 768];
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -147,6 +147,8 @@ for (const width of WIDTHS) {
           assert.ok(state.ancestorsRendered, "no ancestor may hide the opener");
           assert.ok(state.clientRects > 0 && state.width > 0 && state.height > 0, "opener must have a layout box");
           assert.ok(state.left >= 0 && state.right <= state.viewport + 0.5, "opener must sit inside the viewport horizontally");
+          assert.ok(state.height >= 36, `opener tap target must be >= 36px tall (got ${state.height})`);
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "page must not scroll horizontally");
 
           // Real, actionability-checked click (visible, enabled, receives pointer events).
           await page.click(`#${opener.id}`, { timeout: 5_000 });
