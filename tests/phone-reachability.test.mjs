@@ -159,25 +159,87 @@ function clipPathViolation(value) {
   return `clip-path:${value} can clip the opener away`;
 }
 
-// transform/scale: no zero scale factor on either visible axis.
-function scaleViolation(prop, value) {
-  const zero = (token) => {
-    const parsed = parseNumeric(token);
-    return parsed !== null && parsed.n === 0;
-  };
-  if (prop === "scale") {
-    const [x, y] = value.split(/\s+/);
-    return zero(x) || (y !== undefined && zero(y)) ? `scale:${value} collapses the opener` : null;
+// Split a comma list at depth 0 only (empty entries kept, so a missing argument is "").
+function splitTopLevelCommas(text) {
+  const parts = [];
+  let depth = 0;
+  let current = "";
+  for (const ch of text) {
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth -= 1;
+    if (depth === 0 && ch === ",") {
+      parts.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
   }
-  for (const fn of value.matchAll(/([a-z0-9]+)\(([^()]*)\)/g)) {
-    const name = fn[1];
-    const args = fn[2].split(",").map((arg) => arg.trim());
+  parts.push(current.trim());
+  return parts;
+}
+
+// Read a transform list / scale value into top-level terms with balanced parentheses:
+// "translatey(2px) scale(calc(0))" -> [{ name, args, text }, ...]. Bare keywords have args = null.
+// Returns null when the parentheses are unbalanced (unprovable -> caller fails closed).
+function readTerms(value) {
+  const terms = [];
+  let i = 0;
+  while (i < value.length) {
+    if (/\s/.test(value[i])) {
+      i += 1;
+      continue;
+    }
+    const start = i;
+    const name = /^[^\s()]*/.exec(value.slice(i))[0];
+    i += name.length;
+    if (value[i] !== "(") {
+      if (!name) return null; // stray ")"
+      terms.push({ name, args: null, text: name });
+      continue;
+    }
+    let depth = 0;
+    let end = -1;
+    for (let j = i; j < value.length; j += 1) {
+      if (value[j] === "(") depth += 1;
+      else if (value[j] === ")" && --depth === 0) {
+        end = j;
+        break;
+      }
+    }
+    if (end < 0) return null; // unclosed "("
+    terms.push({ name, args: splitTopLevelCommas(value.slice(i + 1, end)), text: value.slice(start, end + 1) });
+    i = end + 1;
+  }
+  return terms;
+}
+
+// A scale axis is acceptable only when it is a plain, provably non-zero number (or percentage).
+// Zero, calc(), var(), keywords, units and anything unparseable all fail closed.
+function provablyNonzeroScale(token) {
+  const parsed = token === undefined ? null : parseNumeric(token);
+  return parsed !== null && parsed.n !== 0 && (parsed.unit === "" || parsed.unit === "%");
+}
+
+// transform/scale: every scale axis (and matrix a/d diagonal) must be provably non-zero.
+function scaleViolation(prop, value) {
+  const terms = readTerms(value);
+  if (terms === null) return `${prop}:${value} has unbalanced parentheses (unprovable)`;
+  if (terms.length === 1 && terms[0].args === null && ["none", "initial", "unset"].includes(terms[0].name)) return null;
+  if (prop === "scale") {
+    // scale: <x> [<y> [<z>]]; x and y are the visible axes.
+    const ok = terms.length >= 1 && terms.length <= 3 && terms.slice(0, 2).every((term) => provablyNonzeroScale(term.text));
+    return ok ? null : `scale:${value} collapses the opener or cannot be proven non-zero`;
+  }
+  for (const { name, args, text } of terms) {
+    if (args === null) return `transform:${value} has unprovable term "${text}"`;
     let axes = null;
-    if (name === "scale") axes = [args[0], args[1] ?? args[0]];
+    if (name === "scale") axes = [args[0], args.length > 1 ? args[1] : args[0]];
     else if (name === "scale3d") axes = [args[0], args[1]];
-    else if (name === "scalex") axes = [args[0]];
-    else if (name === "scaley") axes = [args[0]];
-    if (axes && axes.some(zero)) return `transform:${value} scales the opener to nothing`;
+    else if (name === "scalex" || name === "scaley") axes = [args[0]];
+    else if (name === "matrix") axes = [args[0], args[3]]; // a, d
+    else if (name === "matrix3d") axes = [args[0], args[5]]; // m11, m22
+    else if (name === "var" || name === "calc" || name === "") return `transform:${value} cannot be proven to keep the opener`;
+    if (axes && !axes.every(provablyNonzeroScale)) return `transform:${value} scales the opener to nothing or cannot be proven non-zero`;
   }
   return null;
 }
@@ -198,7 +260,7 @@ function hidingViolations(body) {
     let problem = null;
     if (prop === "opacity") problem = opacityViolation(value);
     else if (prop === "clip-path" || prop === "-webkit-clip-path") problem = clipPathViolation(value);
-    else if (prop === "transform" || prop === "scale") problem = scaleViolation(prop, value);
+    else if (prop === "transform" || prop === "-webkit-transform" || prop === "scale") problem = scaleViolation(prop, value);
     else if (prop === "filter" || prop === "-webkit-filter") problem = filterViolation(value);
     if (problem) found.push(problem);
   }
@@ -218,6 +280,17 @@ test("guard self-test: hiding mutations fail, clean opener declarations pass", (
     "transform:scale(0)", "transform: scale(0, 0)", "transform:scale(0.0)", "transform:scaleX(0)",
     "transform:scaleY(0)", "transform:scale(1, 0)", "transform:scale(0, 1)", "transform:translateY(2px) scale(0)",
     "transform:scale3d(0, 1, 1)", "scale:0", "scale: 0 1",
+    // ff5 (E2-A/B/C): vendor-prefixed transform, nested calc()/var(), scale property, matrix collapse.
+    "-webkit-transform:scale(0)", "-webkit-transform:scale(calc(0))", "transform:scale(calc(0))",
+    "transform:scale(var(--factor,0))", "transform:translateY(2px) scale(calc(0))", "scale:calc(0)", "scale:var(--x)",
+    "transform:matrix(0,0,0,0,0,0)", "transform:matrix(1,0,0,0,0,0)",
+    "transform:matrix3d(0,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1)",
+    "transform:matrix(0,0,0,1,0,0)", "transform:matrix(var(--a),0,0,1,0,0)", "transform:matrix(1,0,0,calc(0),0,0)",
+    "transform:matrix3d(1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,1)", "transform:matrix3d(1,0,0,0, 0,var(--m),0,0, 0,0,1,0, 0,0,0,1)",
+    "transform:scale3d(var(--x),1,1)", "transform:scale3d(1,calc(0),1)", "transform:scaleX(calc(0))", "transform:scaleY(var(--y,0))",
+    "transform:scale(1) scale(calc(0))", "transform:scale(1)scale(0)", "transform:translateY(calc(1px + 2px)) scale(0)",
+    "transform:scale(calc(var(--a) * 0))", "transform:scale(0px)", "transform:var(--t)", "transform:inherit", "transform:scale(calc(0)",
+    "scale:inherit", "scale:1 calc(0)", "scale:calc(1 + 2) 0", "scale:0 0 1",
     "filter:opacity(0)", "filter:opacity(0%)", "filter:opacity(0.0)", "filter:blur(1px) opacity(0)",
     "filter:opacity(0) blur(1px)", "filter:brightness(1) opacity(0.01) contrast(1)", "-webkit-filter:opacity(0)",
   ];
@@ -229,6 +302,10 @@ test("guard self-test: hiding mutations fail, clean opener declarations pass", (
     "clip-path:none", "clip-path:inset(0)", "clip-path: inset(0px 0px 0px 0px)", "clip-path:inset(0% 0)",
     "clip-path:inset(0 round 8px)", "-webkit-clip-path:none",
     "transform:none", "transform:scale(1)", "transform:scale(0.98)", "transform:translateY(1px)", "transform:scaleX(1) scaleY(1)",
+    // ff5: plain non-zero scale/matrix values and the none/initial/unset keywords stay clean.
+    "-webkit-transform:none", "-webkit-transform:scale(1)", "transform:matrix(1,0,0,1,0,0)", "transform:matrix(0.98, 0, 0, 0.98, 0, 0)",
+    "transform:matrix3d(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1)", "transform:translateY(2px) scale(0.98)", "transform:initial",
+    "scale:none", "scale:1 1", "scale:initial", "scale:unset", "scale:0.98", "scale:50% 50%", "transform:scale(1, 0.98)",
     "filter:none", "filter:opacity(1)", "filter:opacity(100%)", "filter:blur(0) drop-shadow(0 1px 2px #000)",
     "min-height:44px; max-width:100%; opacity:1; filter:none; clip-path:none",
   ];
