@@ -400,19 +400,14 @@ function boundedVertical(token, { allowAuto = false } = {}) {
   if (parsed.unit === "%") return Math.abs(parsed.n) <= 100;
   return false;
 }
-const boundedMatrixOffset = (token) => {
-  const parsed = parseNumeric(token);
-  return parsed !== null && parsed.unit === "" && Math.abs(parsed.n) <= MAX_VERTICAL_PX;
-};
-
 // translate property (<x> [<y> [<z>]]) plus the top/bottom/inset/margin-top family that shift an opener vertically.
 function offsetViolation(prop, value) {
   if (isResetKeyword(value)) return null;
   const fail = () => `${prop}:${value} displaces the opener vertically beyond ${MAX_VERTICAL_PX}px (or cannot be proven bounded)`;
   if (prop === "translate") {
     const terms = readTerms(value);
-    if (terms === null || terms.length < 1 || terms.length > 3 || terms.some((term) => term.args !== null)) return fail();
-    return boundedVertical(terms.length > 1 ? terms[1].text : "0") ? null : fail();
+    // Structure only: the vertical component is judged cumulatively with the transform chain (ff9, chainViolations).
+    return terms === null || terms.length < 1 || terms.length > 3 || terms.some((term) => term.args !== null) ? fail() : null;
   }
   const tokens = value.split(/\s+/).filter(Boolean);
   const allowAuto = true;
@@ -443,14 +438,228 @@ function scaleViolation(prop, value) {
     else if (name === "matrix" || name === "matrix3d") {
       const problem = matrixViolation(name, args);
       if (problem) return problem;
-      if (!boundedMatrixOffset(args[name === "matrix" ? 5 : 13])) return `transform:${value} translates the opener vertically beyond ${MAX_VERTICAL_PX}px (or unprovable)`;
     } else if (name === "var" || name === "calc" || name === "") return `transform:${value} cannot be proven to keep the opener`;
     if (axes && !axes.every(provablyNonzeroScale)) return `transform:${value} scales the opener to nothing or cannot be proven non-zero`;
-    // ff8 (FF8-1): translate()/translateY()/translate3d() vertical component.
-    const vertical = name === "translate" ? [args[1] ?? "0"] : name === "translatey" ? [args[0]] : name === "translate3d" ? [args[1]] : null;
-    if (vertical && !vertical.every((token) => boundedVertical(token))) return `transform:${value} displaces the opener vertically beyond ${MAX_VERTICAL_PX}px (or cannot be proven bounded)`;
+    // ff8/ff9 (FF8-1): translate()/translateY()/translate3d()/matrix() vertical components are summed over the whole
+    // chain (and over the translate/rotate/scale properties) by chainViolations(), not judged term by term.
   }
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// ff9 (FF8-1 residual): cumulative vertical displacement over the transform chain.
+// The final transform is the product translate * rotate * scale * transform-list (CSS Transforms 2), so every
+// translation is multiplied by the linear part of all terms to its left. The chain is modelled as 2D affine terms
+// (translate*, scale*, matrix, matrix3d 2D part, rotate, skew) and the vertical offset of the opener's origin is
+//   exact net   - signed sum, when every linear part is exact (translate/scale/matrix/identity): opposite offsets
+//                 may cancel only because the net is provable;
+//   |.| bound   - sum of absolute values (with absolute linear parts) as soon as a trig term (rotate/skew) makes the
+//                 matrix inexact.
+// Any component that is not a plain px/em/rem/% length or plain number (vh, calc(), var(), unknown function,
+// unbalanced parentheses) is unbounded and fails closed. Terms outside the 2D model (rotateX/Y, rotate3d,
+// perspective, projective matrix3d) fail closed when the chain also contains a non-zero translation.
+// ---------------------------------------------------------------------------
+const CHAIN_EPSILON = 1e-6;
+const MAX_CHAIN_COMBINATIONS = 64;
+
+// px/em/rem -> { px, pct: 0 }; % -> { px: 0, pct }; zero in any unit -> zeros; everything else null (unbounded).
+function chainLength(token) {
+  const parsed = parseNumeric(String(token ?? "").trim());
+  if (!parsed) return null;
+  if (parsed.n === 0) return { px: 0, pct: 0 };
+  if (parsed.unit === "px") return { px: parsed.n, pct: 0 };
+  if (parsed.unit === "em" || parsed.unit === "rem") return { px: parsed.n * 16, pct: 0 };
+  if (parsed.unit === "%") return { px: 0, pct: parsed.n };
+  return null;
+}
+function chainNumber(token) {
+  const parsed = parseNumeric(String(token ?? "").trim());
+  if (!parsed) return null;
+  if (parsed.unit === "") return parsed.n;
+  return parsed.unit === "%" ? parsed.n / 100 : null;
+}
+function chainAngle(token) {
+  const parsed = parseNumeric(String(token ?? "").trim());
+  if (!parsed) return null;
+  if (parsed.n === 0) return 0;
+  const perUnit = { deg: Math.PI / 180, rad: 1, grad: Math.PI / 200, turn: 2 * Math.PI }[parsed.unit];
+  return perUnit === undefined ? null : parsed.n * perUnit;
+}
+
+const translationOp = (x, y) => ({ type: "translate", x, y });
+const linearOp = (a, b, c, d, inexact = false) => ({ type: "linear", m: [a, b, c, d], inexact });
+
+// One transform-list term -> ops ([] = no effect on the 2D vertical offset), { mixing: true }, or null (unbounded).
+function termOps({ name, args }) {
+  if (args === null) return null;
+  const zero = { px: 0, pct: 0 };
+  const lengths = (list) => {
+    const parsed = list.map(chainLength);
+    return parsed.some((p) => p === null) ? null : parsed;
+  };
+  const numbers = (list) => {
+    const parsed = list.map(chainNumber);
+    return parsed.some((p) => p === null) ? null : parsed;
+  };
+  switch (name) {
+    case "translate": {
+      if (args.length < 1 || args.length > 2) return null;
+      const p = lengths(args);
+      return p && [translationOp(p[0], p[1] ?? zero)];
+    }
+    case "translatex": {
+      const p = args.length === 1 ? lengths(args) : null;
+      return p && [translationOp(p[0], zero)];
+    }
+    case "translatey": {
+      const p = args.length === 1 ? lengths(args) : null;
+      return p && [translationOp(zero, p[0])];
+    }
+    case "translate3d": {
+      const p = args.length === 3 ? lengths(args) : null;
+      return p && [translationOp(p[0], p[1])];
+    }
+    case "translatez": return args.length === 1 && lengths(args) ? [] : null;
+    case "scale": {
+      if (args.length < 1 || args.length > 2) return null;
+      const n = numbers(args);
+      return n && [linearOp(n[0], 0, 0, n[1] ?? n[0])];
+    }
+    case "scalex": { const n = args.length === 1 ? numbers(args) : null; return n && [linearOp(n[0], 0, 0, 1)]; }
+    case "scaley": { const n = args.length === 1 ? numbers(args) : null; return n && [linearOp(1, 0, 0, n[0])]; }
+    case "scale3d": { const n = args.length === 3 ? numbers(args) : null; return n && [linearOp(n[0], 0, 0, n[1])]; }
+    case "scalez": return args.length === 1 && numbers(args) ? [] : null;
+    case "rotate": case "rotatez": {
+      const r = args.length === 1 ? chainAngle(args[0]) : null;
+      return r === null ? null : [linearOp(Math.cos(r), Math.sin(r), -Math.sin(r), Math.cos(r), true)];
+    }
+    case "skewx": { const r = args.length === 1 ? chainAngle(args[0]) : null; return r === null ? null : [linearOp(1, 0, Math.tan(r), 1, true)]; }
+    case "skewy": { const r = args.length === 1 ? chainAngle(args[0]) : null; return r === null ? null : [linearOp(1, Math.tan(r), 0, 1, true)]; }
+    case "skew": {
+      if (args.length < 1 || args.length > 2) return null;
+      const ax = chainAngle(args[0]);
+      const ay = args.length > 1 ? chainAngle(args[1]) : 0;
+      return ax === null || ay === null ? null : [linearOp(1, Math.tan(ay), Math.tan(ax), 1, true)];
+    }
+    case "matrix": {
+      const n = args.length === 6 ? args.map((a) => parseNumeric(a)) : null;
+      if (!n || n.some((p) => p === null || p.unit !== "")) return null;
+      const v = n.map((p) => p.n);
+      return [translationOp({ px: v[4], pct: 0 }, { px: v[5], pct: 0 }), linearOp(v[0], v[1], v[2], v[3])];
+    }
+    case "matrix3d": {
+      const n = args.length === 16 ? args.map((a) => parseNumeric(a)) : null;
+      if (!n || n.some((p) => p === null || p.unit !== "")) return null;
+      const v = n.map((p) => p.n);
+      // A projective part (m14/m24/m34 != 0 or m44 != 1) rescales the 2D offset by w: outside the affine model.
+      if (v[3] !== 0 || v[7] !== 0 || v[11] !== 0 || v[15] !== 1) return { mixing: true };
+      return [translationOp({ px: v[12], pct: 0 }, { px: v[13], pct: 0 }), linearOp(v[0], v[1], v[4], v[5])];
+    }
+    case "rotatex": case "rotatey": case "rotate3d": case "perspective": return { mixing: true };
+    default: return null;
+  }
+}
+
+// translate / rotate / scale properties and the transform list -> ops, or null when unparseable.
+function propertyOps(prop, value) {
+  if (isResetKeyword(value)) return [];
+  const terms = readTerms(value);
+  if (terms === null) return null;
+  if (prop === "transform") {
+    const ops = [];
+    for (const term of terms) {
+      const termResult = termOps(term);
+      if (termResult === null) return null;
+      if (termResult.mixing) ops.mixing = true;
+      else ops.push(...termResult);
+    }
+    return ops;
+  }
+  if (terms.some((term) => term.args !== null)) return null;
+  const tokens = terms.map((term) => term.text);
+  if (prop === "translate") {
+    if (tokens.length < 1 || tokens.length > 3) return null;
+    const p = tokens.slice(0, 2).map(chainLength);
+    if (p.some((x) => x === null) || (tokens[2] !== undefined && chainLength(tokens[2]) === null)) return null;
+    return [translationOp(p[0], p[1] ?? { px: 0, pct: 0 })];
+  }
+  if (prop === "scale") {
+    if (tokens.length < 1 || tokens.length > 3) return null;
+    const n = tokens.slice(0, 2).map(chainNumber);
+    return n.some((x) => x === null) ? null : [linearOp(n[0], 0, 0, n[1] ?? n[0])];
+  }
+  // rotate: <angle> is a 2D rotation; the axis forms (x|y|z <angle>, <x> <y> <z> <angle>) are outside the model.
+  if (tokens.length === 1) {
+    const r = chainAngle(tokens[0]);
+    return r === null ? null : [linearOp(Math.cos(r), Math.sin(r), -Math.sin(r), Math.cos(r), true)];
+  }
+  return Object.assign([], { mixing: true });
+}
+
+// Vertical displacement of a composed op list: { px, pct } (>= 0 magnitudes after the bound check) or a failure string.
+function composedVertical(ops) {
+  const inexact = ops.some((op) => op.type === "linear" && op.inexact);
+  const w = (n) => (inexact ? Math.abs(n) : n);
+  let [a, b, c, d] = [1, 0, 0, 1];
+  let px = 0;
+  let pct = 0;
+  for (const op of ops) {
+    if (op.type === "linear") {
+      const [la, lb, lc, ld] = op.m.map(w);
+      [a, b, c, d] = [a * la + c * lb, b * la + d * lb, a * lc + c * ld, b * lc + d * ld];
+      continue;
+    }
+    px += b * w(op.x.px) + d * w(op.y.px);
+    pct += d * w(op.y.pct);
+    // A percentage x offset is relative to the (unknown) width: it reaches the vertical axis only through b.
+    if (op.x.pct !== 0 && Math.abs(b) > CHAIN_EPSILON) return "an x percentage offset is rotated into the vertical axis (unprovable)";
+  }
+  return { px: Math.abs(px), pct: Math.abs(pct) };
+}
+
+function chainBoundProblem(ops) {
+  const hasTranslation = ops.some((op) => op.type === "translate" && (op.x.px !== 0 || op.x.pct !== 0 || op.y.px !== 0 || op.y.pct !== 0));
+  if (ops.mixing) return hasTranslation ? "has a term outside the 2D model (rotateX/Y, rotate3d, perspective, projective matrix3d) next to a translation" : null;
+  const total = composedVertical(ops);
+  if (typeof total === "string") return total;
+  if (total.pct <= CHAIN_EPSILON && total.px <= MAX_VERTICAL_PX + CHAIN_EPSILON) return null;
+  if (total.px <= CHAIN_EPSILON && total.pct <= 100 + CHAIN_EPSILON) return null;
+  return total.px > CHAIN_EPSILON && total.pct > CHAIN_EPSILON
+    ? `mixes px and % vertical offsets (${total.px}px + ${total.pct}%), unprovable`
+    : `cumulative vertical displacement ${total.px > CHAIN_EPSILON ? `${total.px}px` : `${total.pct}%`} exceeds ${MAX_VERTICAL_PX}px (100% of the opener's height)`;
+}
+
+// Declarations that compose in one rule: translate, rotate, scale, then transform (and its -webkit- alias). Several
+// declarations of one property are alternatives (the winner is not provable), so the worst combination is judged.
+function chainViolations(declarations) {
+  const groups = { translate: [], rotate: [], scale: [], transform: [] };
+  for (const { prop, value } of declarations) {
+    if (prop === "transform" || prop === "-webkit-transform") groups.transform.push(value);
+    else if (groups[prop]) groups[prop].push(value);
+  }
+  const names = Object.keys(groups).filter((name) => groups[name].length > 0);
+  if (names.length === 0) return [];
+  const combinations = names.reduce((count, name) => count * groups[name].length, 1);
+  if (combinations > MAX_CHAIN_COMBINATIONS) return [`transform chain has ${combinations} declaration combinations (unprovable)`];
+  const found = [];
+  const walk = (index, picked) => {
+    if (index === names.length) {
+      const parts = picked.map(({ name, value }) => ({ name, value, ops: propertyOps(name, value) }));
+      const bad = parts.find((part) => part.ops === null);
+      const label = picked.map(({ name, value }) => `${name}:${value}`).join("; ");
+      if (bad) return found.push(`${label} has a vertical component that cannot be proven bounded (vh/calc()/var()/unknown), failing closed`);
+      const ops = parts.flatMap((part) => part.ops);
+      ops.mixing = parts.some((part) => part.ops.mixing === true);
+      const problem = chainBoundProblem(ops);
+      if (problem) found.push(`${label} ${problem}`);
+      return undefined;
+    }
+    const name = names[index];
+    for (const value of groups[name]) walk(index + 1, [...picked, { name, value }]);
+    return undefined;
+  };
+  walk(0, []);
+  return found;
 }
 
 // mask / mask-image (and -webkit- forms): only none/initial/unset are provably non-masking; a gradient,
@@ -510,7 +719,8 @@ function escapedPropertyProblem(prop) {
 // All value-level "present but invisible" violations in one opener rule body.
 function hidingViolations(body) {
   const found = [];
-  for (const { prop, value, escapedProp } of declarationList(body)) {
+  const declarations = declarationList(body);
+  for (const { prop, value, escapedProp } of declarations) {
     let problem = null;
     // An escaped property name that does not decode to a guarded property (e.g. content-vis\69bility, where \69b is
     // greedy hex) cannot be proven harmless, so it fails closed.
@@ -525,6 +735,8 @@ function hidingViolations(body) {
     else if (prop === "content-visibility") problem = contentVisibilityViolation(value);
     if (problem) found.push(problem);
   }
+  // ff9: translate/rotate/scale/transform compose, so their vertical offsets are judged cumulatively.
+  found.push(...chainViolations(declarations));
   return found;
 }
 
@@ -787,4 +999,83 @@ test("FF8-6 selector exclusion only exempts selectors whose subject is the inten
   assert.deepEqual(flagged(".workspace-actions:has(.nav-buttons)", "display:flex; min-height:44px"), []);
   // A broken top-level comma split must not smuggle a selector past the filter.
   assert.ok(flagged(".workspace-actions:is(.a, .nav-buttons) , .x").length > 0);
+});
+
+// ---------------------------------------------------------------------------
+// PR #7 fix-forward 9 (seat3 FF8-1 residual): cumulative vertical displacement across the transform chain.
+// ---------------------------------------------------------------------------
+
+test("FF9-1 static guard sums vertical displacement across the whole transform chain", () => {
+  const hides = [
+    // Each term is <= 48px on its own; the chain is not.
+    "transform:translateY(48px) translateY(48px)", "transform:translateY(48px) translate(0, 1px)", "transform:translateY(30px) translate(0, 30px)",
+    "transform:translateY(30px) translate3d(0, 30px, 0)", "transform:translate(0, 30px) translateY(30px) translateX(5px)",
+    "transform:translateY(24px) translateY(24px) translateY(1px)", "transform:translateY(16px) translateY(16px) translateY(16px) translateY(1px)",
+    "transform:translateY(-48px) translateY(-48px)", "-webkit-transform:translateY(48px) translateY(48px)", "transform:tr\\61nslateY(48px) translateY(48px)",
+    "transform:translateY(2em) translateY(2em)", "transform:translateY(1.5rem) translateY(1.5rem) translateY(1px)",
+    // matrix()/matrix3d() ty is part of the chain.
+    "transform:matrix(1,0,0,1,0,30) translateY(30px)", "transform:translateY(30px) matrix(1,0,0,1,0,30)",
+    "transform:matrix(1,0,0,1,0,48) translateY(1px)", "transform:matrix(1,0,0,1,0,30) matrix(1,0,0,1,0,30)",
+    "transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,30,0,1) translateY(30px)", "transform:translate3d(0,30px,0) matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,30,0,1)",
+    // Only an exact net may cancel: these nets (or sums of magnitudes) stay above 48px.
+    "transform:translateY(100px) translateY(-40px)", "transform:translateY(-100px) translateY(40px)", "transform:translateY(-100px) translateY(-100px)",
+    "transform:translateY(100px) translateX(10px) translateY(-40px)",
+    // Linear parts left of a translation amplify it (scale) or rotate it into the vertical axis.
+    "transform:scale(2) translateY(30px)", "transform:scale(1, 2) translateY(30px)", "transform:matrix(1,0,0,2,0,0) translateY(30px)",
+    "transform:rotate(90deg) translateX(60px)", "transform:rotate(30deg) translateY(30px) translateY(-30px)", "transform:skewX(45deg) translateY(30px) translateY(30px)",
+    "transform:skewY(45deg) translateX(60px)",
+    // Percent offsets are relative to the opener's own height: they are summed, and never mixed with px.
+    "transform:translateY(60%) translateY(60%)", "transform:translateY(100%) translateY(1%)", "transform:translateY(50%) translateY(10px)",
+    "transform:translateY(10px) translateY(50%)",
+    // Cross-property composition: translate/scale/rotate properties compose with transform (translate, rotate, scale, transform).
+    "translate:0 30px; transform:translateY(30px)", "transform:translateY(30px); translate:0 30px", "scale:2; transform:translateY(30px)",
+    "translate:0 30px; transform:translateY(30px) translateY(1px)", "rotate:90deg; transform:translateX(60px)", "translate:0 49px; transform:translateY(0)",
+    // Worst case of duplicate declarations applies (last-wins is not provable under !important/fallbacks).
+    "transform:translateY(24px); transform:translateY(24px) translateY(24px) translateY(1px)",
+    // Any unparseable / unbounded component fails closed.
+    "transform:translateY(24px) translateY(100vh)", "transform:translateY(100vh) translateY(24px)", "transform:translateY(24px) translateY(calc(1px))",
+    "transform:translateY(24px) translateY(var(--y))", "transform:translateY(1px) translateY(2vh)", "transform:translateY(1px) translateY(1vmax)",
+    "transform:translateY(1px) translate(0, calc(1px + 1px))", "transform:translateY(1px) matrix(1,0,0,1,0,var(--f))",
+    "transform:translateY(1px) translate3d(0, 1vh, 0)", "transform:translateY(1px) translateY(1ch)", "transform:translateY(1px) translateY(1)",
+    "transform:translateY(1px) bogus(1)", "transform:translateY(1px) rotate(var(--a))", "transform:translateY(1px) scale(var(--s))",
+    "transform:translateY(1px) translateY(1px", "translate:0 1px 1px 1px; transform:translateY(1px)", "transform:translateY(1px) matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,var(--y),0,1)",
+    // Terms outside the 2D affine model cannot be proven to leave the vertical axis alone once a translation exists.
+    "transform:translateY(1px) rotateX(10deg)", "transform:rotateX(10deg) translateY(1px)", "transform:perspective(100px) translateY(10px)",
+    "transform:rotate3d(1,0,0,10deg) translateY(10px)", "transform:matrix3d(1,0,0,0.001,0,1,0,0,0,0,1,0,0,0,0,1) translateY(10px)",
+    "transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,2) translateY(10px)",
+  ];
+  for (const decls of hides) {
+    assert.ok(hidingViolations(decls).length > 0, `guard must fail for { ${decls} }`);
+  }
+  const clean = [
+    // Cumulative bound <= 48px.
+    "transform:translateY(24px) translateY(24px)", "transform:translateY(12px) translateY(12px) translateY(12px) translateY(12px)",
+    "transform:translateY(24px) translate(0, 24px)", "transform:translate3d(0,24px,0) translateY(24px)", "transform:translateY(-24px) translateY(-24px)",
+    "transform:translateY(1.5em) translateY(1.5em)", "-webkit-transform:translateY(24px) translateY(24px)", "transform:translateY(48px)",
+    "transform:matrix(1,0,0,1,0,24) translateY(24px)", "transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,24,0,1) translateY(24px)",
+    "transform:translateX(500px) translateY(48px)", "transform:translateX(500px) translateX(500px)", "transform:translateY(0) translateY(0)",
+    // Scale to the right of a translation does not amplify it; scale below 1 shrinks later ones.
+    "transform:translateY(30px) scale(2)", "transform:translateY(24px) scale(0.98) translateY(24px)", "transform:scale(0.5) translateY(90px)",
+    // Exact nets: opposite offsets that provably cancel (all components exact px/em/rem/matrix numbers).
+    "transform:translateY(48px) translateY(-48px)", "transform:translateY(100px) translateY(-52px)", "transform:translateY(-100px) translateY(52px)",
+    "transform:translateY(100px) translateY(-100px)", "transform:translateY(60px) translateY(-30px) translateY(18px)", "transform:matrix(1,0,0,1,0,100) translateY(-52px)",
+    // Non-exact (rotate/skew) chains are bounded by the sum of absolute values.
+    "transform:rotate(30deg) translateY(10px) translateY(-10px)", "transform:rotate(90deg) translateX(40px) translateY(20px)", "transform:translateY(20px) rotate(45deg) translateY(20px)",
+    "transform:rotate(180deg)", "transform:rotate(180deg) translateY(2px)", "transform:rotateX(10deg)", "transform:rotateY(180deg)", "transform:translateX(-40px) scale(0.97)",
+    // Percent offsets: summed separately from px, <= 100% of the opener's own height.
+    "transform:translateY(-50%) translateY(50%)", "transform:translateY(40%) translateY(40%)", "transform:translate(-50%, -50%)", "transform:translateY(-100%)",
+    "transform:translateY(50%) scale(0.5) translateY(50%)",
+    // Cross-property composition within the bound.
+    "translate:0 24px; transform:translateY(24px)", "translate:0 30px; transform:translateY(-30px)", "scale:0.5; transform:translateY(90px)", "rotate:180deg; transform:translateY(2px)",
+    "transform:translateY(24px); -webkit-transform:translateY(24px)", "translate:none; transform:none", "scale:1; translate:0 48px",
+  ];
+  for (const decls of clean) {
+    assert.deepEqual(hidingViolations(decls), [], `guard must pass for { ${decls} }`);
+  }
+});
+
+test("FF9-1 the real mobile CSS still passes the cumulative guard on every opener rule", () => {
+  for (const rule of openerRules(mobileBlock(css))) {
+    assert.deepEqual(hidingViolations(rule.body), [], `${rule.selectors.join(", ")}: cumulative vertical displacement`);
+  }
 });

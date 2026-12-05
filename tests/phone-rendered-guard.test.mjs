@@ -68,6 +68,25 @@ const REJECTED = [
   { why: "FF8-6 ancestor opacity .5", view: LANDING, css: ":has(> #cramOpenBtn){opacity:0.5!important}" },
   { why: "FF8-6 stacked ancestor opacity .9 * .9", view: LANDING, css: ":has(> #cramOpenBtn){opacity:0.9!important} .app-body{opacity:0.9!important}" },
   { why: "FF8-6 opener opacity .001", view: LANDING, css: "#cramOpenBtn{opacity:0.001!important}" },
+  // FF9-1: cumulative vertical displacement. Every individual translation is <= 48px; the sum is not.
+  { why: "FF9-1 opener translateY(48px) translateY(48px)", view: LANDING, css: "#cramOpenBtn{transform:translateY(48px) translateY(48px)!important}" },
+  { why: "FF9-1 opener translateY(30px) translate3d(0,30px,0)", view: LANDING, css: "#cramOpenBtn{transform:translateY(30px) translate3d(0,30px,0)!important}" },
+  { why: "FF9-1 opener matrix ty + translateY", view: LANDING, css: "#cramOpenBtn{transform:matrix(1,0,0,1,0,30) translateY(30px)!important}" },
+  { why: "FF9-1 opener matrix3d ty + translateY", view: LANDING, css: "#cramOpenBtn{transform:matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,30,0,1) translateY(30px)!important}" },
+  { why: "FF9-1 opener translate property + transform", view: LANDING, css: "#cramOpenBtn{translate:0 30px!important;transform:translateY(30px)!important}" },
+  { why: "FF9-1 opener scale(2) amplifies translateY(30px)", view: LANDING, css: "#cramOpenBtn{transform-origin:0 0!important;transform:scale(2) translateY(30px)!important}" },
+  { why: "FF9-1 parent + opener translateY(30px) each", view: LANDING, css: ":has(> #cramOpenBtn){transform:translateY(30px)!important} #cramOpenBtn{transform:translateY(30px)!important}" },
+  { why: "FF9-1 grandparent + parent + opener translateY(20px) each", view: LANDING, css: ":has(> * > #cramOpenBtn){transform:translateY(20px)!important} :has(> #cramOpenBtn){transform:translateY(20px)!important} #cramOpenBtn{transform:translateY(20px)!important}" },
+  { why: "FF9-1 negative net beyond bound translateY(-100px) translateY(40px)", view: LANDING, css: "#cramOpenBtn{transform:translateY(-100px) translateY(40px)!important}" },
+];
+
+// Cumulative displacement the rendered guard must still permit (exact nets within the 48px bound).
+const ACCEPTED_DISPLACEMENT = [
+  { why: "translateY(24px) translateY(24px)", css: "#cramOpenBtn{transform:translateY(24px) translateY(24px)!important}" },
+  { why: "matrix ty 24 + translateY(24px)", css: "#cramOpenBtn{transform:matrix(1,0,0,1,0,24) translateY(24px)!important}" },
+  { why: "exact net translateY(100px) translateY(-100px)", css: "#cramOpenBtn{transform:translateY(100px) translateY(-100px)!important}" },
+  { why: "parent +30px / opener -30px nets to zero", css: ":has(> #cramOpenBtn){transform:translateY(30px)!important} #cramOpenBtn{transform:translateY(-30px)!important}" },
+  { why: "parent 20px + opener 20px", css: ":has(> #cramOpenBtn){transform:translateY(20px)!important} #cramOpenBtn{transform:translateY(20px)!important}" },
 ];
 
 for (const mutation of REJECTED) {
@@ -76,6 +95,27 @@ for (const mutation of REJECTED) {
     assert.ok(renderedViolations(state).length > 0, `rendered guard must reject { ${mutation.css} }`);
   });
 }
+
+for (const accepted of ACCEPTED_DISPLACEMENT) {
+  test(`rendered guard accepts bounded cumulative displacement: ${accepted.why}`, { timeout: 180_000 }, async () => {
+    const state = await probeState(LANDING, accepted.css);
+    assert.deepEqual(renderedViolations(state), [], `rendered guard must accept { ${accepted.css} }`);
+  });
+}
+
+// renderedViolations is pure: a state whose chain displacement is unmeasurable fails closed, an exact net is judged.
+test("rendered guard fails closed on an unmeasurable displacement and judges the exact net", { timeout: 180_000 }, async () => {
+  const base = await probeState(LANDING, "");
+  assert.deepEqual(renderedViolations(base), []);
+  for (const bad of [Number.NaN, undefined, Infinity, 48.5, -48.5, 96]) {
+    assert.ok(renderedViolations({ ...base, transformDisplacementY: bad }).length > 0, `transformDisplacementY ${bad} must fail`);
+  }
+  for (const ok of [0, 48, -48, 24]) {
+    assert.deepEqual(renderedViolations({ ...base, transformDisplacementY: ok }), [], `transformDisplacementY ${ok} must pass`);
+  }
+  assert.ok(renderedViolations({ ...base, excursionTotal: 60 }).length > 0, "summed container excursion above the bound must fail");
+  assert.ok(renderedViolations({ ...base, excursionTotal: Number.NaN }).length > 0, "unmeasurable excursion must fail");
+});
 
 test("rendered guard accepts the untouched openers (landing and study)", { timeout: 180_000 }, async () => {
   for (const view of [LANDING, STUDY]) {

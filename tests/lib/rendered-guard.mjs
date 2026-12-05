@@ -12,6 +12,8 @@ export const OPAQUE_MIN = 0.99;
 // Max vertical drift (CSS px) of an element outside its parent's box (matches the static guard's 48px bound).
 export const CONTAINER_TOLERANCE_PX = 48;
 export const MIN_TAP_TARGET_PX = 36;
+// Sub-pixel layout rounding allowed on the displacement bounds (an exact 24px + 24px chain measures 48px +/- noise).
+export const DISPLACEMENT_EPSILON_PX = 0.05;
 
 export async function collectState(page, id) {
   return page.evaluate(({ targetId, tolerance }) => {
@@ -75,18 +77,64 @@ export async function collectState(page, id) {
 
     // Intended-container reachability: every node of the chain must stay inside its parent's box (+ tolerance), so a
     // translateY(10000px)/top:10000px on the opener *or an ancestor* is caught, while a scroll container may scroll.
+    // ff9 (FF8-1 residual): each node may stay within `tolerance` of its parent, and the excursions of the whole chain are
+    // also summed (opener +48 and parent +48 is 96 from the grandparent), see excursionTotal below.
     const displaced = [];
-    for (let node = el; node.parentElement && node.parentElement !== document.documentElement; node = node.parentElement) {
-      const parent = node.parentElement;
-      const ps = getComputedStyle(parent);
-      const pr = parent.getBoundingClientRect();
-      const nr = node.getBoundingClientRect();
-      if (ps.display === "contents" || getComputedStyle(node).display === "contents" || pr.height === 0 || nr.height === 0) continue;
-      if (/auto|scroll/.test(ps.overflowY)) continue;
+    const chainExcursions = (onNode) => {
+      let total = 0;
+      for (let node = el; node.parentElement && node.parentElement !== document.documentElement; node = node.parentElement) {
+        const parent = node.parentElement;
+        const ps = getComputedStyle(parent);
+        const pr = parent.getBoundingClientRect();
+        const nr = node.getBoundingClientRect();
+        if (ps.display === "contents" || getComputedStyle(node).display === "contents" || pr.height === 0 || nr.height === 0) continue;
+        if (/auto|scroll/.test(ps.overflowY)) continue;
+        total += Math.max(0, pr.top - nr.top, nr.bottom - pr.bottom);
+        if (onNode) onNode(node, parent, nr, pr);
+      }
+      return total;
+    };
+    chainExcursions((node, parent, nr, pr) => {
       if (nr.top < pr.top - tolerance || nr.bottom > pr.bottom + tolerance) {
         displaced.push(`${labelOf(node)} outside ${labelOf(parent)} (top ${Math.round(nr.top - pr.top)}px, bottom ${Math.round(nr.bottom - pr.bottom)}px)`);
       }
+    });
+
+    // ff9: exact net vertical displacement caused by the whole transform chain (transform, translate, scale and rotate
+    // on the opener and every ancestor). The opener's centre is measured with and without those properties; the browser
+    // has already composed every translateY()/matrix ty/translate3d()/translate/scale-amplified offset, so this is the
+    // exact net (cancelling offsets cancel, same-sign offsets add). A measurement that is not a finite number fails closed.
+    const TRANSFORM_PROPS = ["transform", "translate", "scale", "rotate"];
+    const centreY = () => {
+      const r = el.getBoundingClientRect();
+      return r.top + r.height / 2;
+    };
+    const withTransforms = centreY();
+    const nodes = [];
+    for (let node = el; node; node = node.parentElement) if (node.style) nodes.push(node);
+    const snapshot = (node, props) => props.map((p) => [p, node.style.getPropertyValue(p), node.style.getPropertyPriority(p)]);
+    const put = (node, saved) => {
+      for (const [p, v, priority] of saved) {
+        if (v) node.style.setProperty(p, v, priority);
+        else node.style.removeProperty(p);
+      }
+    };
+    // `transition:none` is applied in the same style change so removing/restoring a transform is instantaneous (an
+    // in-flight transition would otherwise report the old position and hide the displacement).
+    const savedTransforms = nodes.map((node) => snapshot(node, TRANSFORM_PROPS));
+    const savedTransitions = nodes.map((node) => snapshot(node, ["transition"]));
+    for (const node of nodes) {
+      node.style.setProperty("transition", "none", "important");
+      for (const p of TRANSFORM_PROPS) node.style.setProperty(p, "none", "important");
     }
+    const withoutTransforms = centreY();
+    // Container excursions are summed on the transform-free layout: transform displacement is already judged as an exact net
+    // above, and a parent moved +30px with an opener moved -30px must not count as 60px of excursion.
+    const excursionTotal = chainExcursions();
+    nodes.forEach((node, i) => put(node, savedTransforms[i]));
+    centreY(); // flush layout while transitions are still off, then give the page its own transition back
+    nodes.forEach((node, i) => put(node, savedTransitions[i]));
+    const transformDisplacementY = withTransforms - withoutTransforms;
 
     const layout = {
       width: rect.width,
@@ -119,6 +167,8 @@ export async function collectState(page, id) {
       filterProblems,
       singularTransforms,
       displaced,
+      excursionTotal,
+      transformDisplacementY,
       reachable,
       ...layout,
     };
@@ -140,6 +190,13 @@ export function renderedViolations(state) {
   if (state.filterProblems.length) found.push(`filter: ${state.filterProblems.join("; ")}`);
   if (state.singularTransforms.length) found.push(`singular transform: ${state.singularTransforms.join("; ")}`);
   if (state.displaced.length) found.push(`displaced out of its container: ${state.displaced.join("; ")}`);
+  // ff9: bounds are on cumulative displacement. NaN/undefined/Infinity (unmeasurable) fail the `<=` comparisons, so they fail closed.
+  if (!(state.excursionTotal <= CONTAINER_TOLERANCE_PX + DISPLACEMENT_EPSILON_PX)) {
+    found.push(`cumulative container excursion ${state.excursionTotal}px exceeds ${CONTAINER_TOLERANCE_PX}px (summed along the ancestor chain)`);
+  }
+  if (!(Math.abs(state.transformDisplacementY) <= CONTAINER_TOLERANCE_PX + DISPLACEMENT_EPSILON_PX)) {
+    found.push(`cumulative transform displacement ${state.transformDisplacementY}px exceeds ${CONTAINER_TOLERANCE_PX}px (net of the whole transform chain, unmeasurable fails closed)`);
+  }
   // content-visibility:auto is permitted when the opener is reachable (hit-test after scrolling) and not skipped;
   // activation itself is asserted by the rendered viewport test's real click.
   if (!state.reachable) found.push("opener is not reachable by scrolling it into view (hit-test failed)");
