@@ -753,6 +753,10 @@ html.trss-fsr-open body {
 /* IMC uses the original dark TRSS exam layout. Keep the paper preview readable. */
 #chapterView,#imcReviewView { display:block; }
 #imcReviewView { overflow-y:auto; min-height:0; flex:1; padding:24px 16px; }
-.cram-doc { color:#0f172a; }
-.cram-doc .cram-doc-missing { color:#475569; }
+.cram-doc { color:var(--text-main); }
+.cram-doc-id,.cram-doc-kind,.cram-doc-source,.cram-doc-missing,.cram-open-desc,.cram-print-help,.cram-print-advice { color:var(--text-muted); }
+.cram-status { color:var(--text-main); }
+.cram-status.is-warning { color:var(--warn); }
+.cram-doc-notice { color:var(--text-main); }
+
 @media(max-width:767px){#imcReviewView{padding:16px 12px 24px}.imc-guide-tools{display:flex;flex-wrap:wrap;gap:8px}.imc-guide-tools .btn-nav{flex:0 1 auto}}
