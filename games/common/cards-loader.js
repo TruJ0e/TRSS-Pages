@@ -9,6 +9,7 @@
 const SITE_ROOT = new URL("../../", import.meta.url);
 
 export const CHAPTERS = {
+  imc: { label: "IMC — Final Exam", files: ["imc/study-data.js"], globals: ["IMC_CARDS"] },
   ch7: {
     label: "Chapter 7 — Emotion & Motivation",
     files: ["core-cards.js", "lesson-cards.js", "extra-cards.js"],

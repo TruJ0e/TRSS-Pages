@@ -24,6 +24,8 @@ const DEFAULTS = { size: "m", font: "lexend", spacing: "normal", contrast: "norm
                    autoRead: true, voiceKind: "woman", speed: "normal", voiceVol: 0.9, sfxVol: 0.6, muted: false,
                    mode: "relaxed", chapter: "ch7" };
 export const settings = Object.assign({}, DEFAULTS, store.get("trss-games-settings", {}));
+const requestedChapter = new URLSearchParams(location.search).get("chapter");
+if (Object.hasOwn(CHAPTERS, requestedChapter)) { settings.chapter = requestedChapter; settings.mode = "relaxed"; }
 // migrate the first-release keys
 if (typeof settings.voice === "boolean") { settings.autoRead = settings.voice; delete settings.voice; }
 if (typeof settings.sound === "boolean") { if (!settings.sound) settings.sfxVol = 0; delete settings.sound; }
