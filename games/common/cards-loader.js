@@ -9,6 +9,7 @@
 const SITE_ROOT = new URL("../../", import.meta.url);
 
 export const CHAPTERS = {
+  "marketing-chapter-9": {"label": "Marketing — Chapter 9: QA Test Fixture (Synthetic - Not Course Material)", "files": ["marketing/chapter-9/core-cards.js", "marketing/chapter-9/lesson-cards.js", "marketing/chapter-9/extra-cards.js"], "globals": ["CH9_CORE_CARDS", "CH9_LESSON_CARDS", "CH9_EXTRA_CARDS"], "back": "../marketing/chapter-9/?view=guide"},
   imc: { label: "IMC — Final Exam", files: ["imc/study-data.js"], globals: ["IMC_CARDS"] },
   ch7: {
     label: "Chapter 7 — Emotion & Motivation",

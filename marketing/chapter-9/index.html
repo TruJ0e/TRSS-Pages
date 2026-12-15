@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="en" data-trss-design="exam-phone-v1">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="description" content="TRSS — TruReview Student Studier: Chapter 9 QA Test Fixture (Synthetic - Not Course Material) interactive study guide with scaffolded flashcards and application practice quizzes." />
+<title>Chapter 9: QA Test Fixture (Synthetic - Not Course Material) — TRSS Study Guide</title>
+<link rel="stylesheet" href="reference.css" />
+<link rel="stylesheet" href="mobile-focus.css" />
+</head>
+<body>
+<div class="app-viewport">
+  <!-- Top Site Navigation & Breadcrumbs Bar -->
+  <header class="site-topbar">
+    <div class="topbar-left">
+      <a href="../../" class="site-logo-link" title="TRSS Home">
+        <span class="site-logo-badge">TRSS</span>
+        <span class="site-logo-text">TruReview Student Studier</span>
+      </a>
+    </div>
+
+    <nav class="site-breadcrumbs" id="siteBreadcrumbs" aria-label="Breadcrumb navigation">
+      <ol class="breadcrumbs-list">
+        <li><a href="../../" id="bcHome" class="breadcrumb-link">TRSS</a></li>
+        <li class="breadcrumb-sep" id="bcSepCourse">›</li>
+        <li><a href="../../#/marketing" id="bcCourse" class="breadcrumb-link">Marketing</a></li>
+        <li class="breadcrumb-sep" id="bcSepChapter">›</li>
+        <li><a href="./?view=guide" id="bcChapter" class="breadcrumb-link">Chapter 9</a></li>
+        <li class="breadcrumb-sep" id="bcSepStudy">›</li>
+        <li><span id="bcStudy" class="breadcrumb-current">Study</span></li>
+      </ol>
+    </nav>
+
+    <div class="topbar-right">
+      <a href="../../" class="topbar-nav-btn" id="navHomeBtn">Home</a>
+      <a href="../../#/marketing" class="topbar-nav-btn" id="navCoursesBtn">Courses</a>
+    </div>
+  </header>
+
+  <!-- Main Views Container -->
+  <main class="site-content" id="siteContent">
+    <section id="chapterView" class="page-view">
+      <div class="view-container">
+        <div class="page-hero">
+          <div class="eyebrow-row">
+            <span class="badge badge-primary">Marketing</span>
+            <span class="badge badge-accent">Chapter 9</span>
+          </div>
+          <h1 class="page-heading">Chapter 9 Study Guide: QA Test Fixture (Synthetic - Not Course Material)</h1>
+          <p class="page-lead">
+            Comprehensive study and practice reference covering all 8 Chapter 9 concepts across 1 syllabus sections, paired with 8 practical scenario questions.
+          </p>
+          <div class="cram-entry-row">
+            <button type="button" class="cram-open-btn" id="cramOpenBtn" data-cram-open aria-describedby="cramOpenDesc">
+              <span class="cram-open-icon" aria-hidden="true">📄</span>
+              <span>Cram Sheet</span>
+            </button>
+            <span class="cram-open-desc" id="cramOpenDesc">One-page printable summary of this chapter's terms and definitions.</span>
+          </div>
+        </div>
+
+        <section id="examCountdown" class="exam-countdown" hidden></section>
+        <noscript><div id="examScheduleFallback" hidden></div></noscript>
+
+        <div class="launcher-grid">
+          <div class="launcher-card">
+            <div class="launcher-header">
+              <span class="launcher-icon" aria-hidden="true">📇</span>
+              <span class="badge badge-primary">8 Flashcards</span>
+            </div>
+            <h2 class="launcher-title">Interactive Flashcards</h2>
+            <p class="launcher-desc">Review the chapter's verified terms, cues, meanings, examples, and distinctions.</p>
+            <a href="./?mode=flashcards" class="btn-primary launcher-btn" id="launchFlashcardsBtn">
+              Launch Flashcards (8) →
+            </a>
+            <!-- Fullscreen Review (Candidate 3): shown by fullscreen-review.js only; absent without JavaScript. -->
+            <button type="button" class="fsr-open-btn" id="fsrOpenBtn" data-fsr-open hidden>
+              <span class="fsr-open-icon" aria-hidden="true">⛶</span>
+              <span class="fsr-open-text">Fullscreen Review</span>
+              <span class="fsr-open-sub">Project one card at a time, term first</span>
+            </button>
+          </div>
+
+          <div class="launcher-card">
+            <div class="launcher-header">
+              <span class="launcher-icon" aria-hidden="true">📝</span>
+              <span class="badge badge-accent">8 Questions</span>
+            </div>
+            <h2 class="launcher-title">Practice Quiz</h2>
+            <p class="launcher-desc">Choose the correct term from four options and get immediate feedback.</p>
+            <a href="./?mode=quiz" class="btn-primary launcher-btn" id="launchQuizBtn">
+              Start Practice Quiz (8) →
+            </a>
+          </div>
+          <div class="launcher-card">
+            <div class="launcher-header"><span class="launcher-icon" aria-hidden="true">📘</span><span class="badge badge-primary">Exam Review</span></div>
+            <h2 class="launcher-title">Short Answer &amp; Quick Review</h2>
+            <p class="launcher-desc">Review definitions and answer prompts before revealing the source-supported answer.</p>
+            <a href="review.html" class="btn-primary launcher-btn" id="launchReviewBtn">Open Exam Review →</a>
+          </div>
+          <div class="launcher-card">
+            <div class="launcher-header"><span class="launcher-icon" aria-hidden="true">🎮</span><span class="badge badge-accent">7 Games</span></div>
+            <h2 class="launcher-title">Study Games</h2>
+            <p class="launcher-desc">Play all seven study games with this pack selected automatically.</p>
+            <a href="../../games/?chapter=marketing-chapter-9" class="btn-primary launcher-btn" id="launchGamesBtn">Play Study Games →</a>
+          </div>
+        </div>
+        <div class="section-block">
+          <div class="section-header"><h3 class="section-title">Chapter 9 Sections &amp; Coverage</h3></div>
+          <div class="topic-tags-grid"><div class="topic-tag-item"><span>Practice</span> <span class="tag-count">(8 cards)</span></div></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="studyView" class="page-view hidden">
+      <header class="app-header">
+        <div class="branding">
+          <div class="eyebrow-row">
+            <a href="./?view=guide" class="study-back-btn top-back-btn" id="studyTopBackBtn" title="Back to study guide">← Guide</a>
+            <span class="eyebrow">TRSS</span>
+            <span class="badge-primary">Chapter 9</span>
+          </div>
+          <h2 class="app-title">TruReview Student Studier</h2>
+        </div>
+
+        <div class="mode-tabs" role="tablist" aria-label="Study modes">
+          <button id="modeFlashcardsBtn" class="mode-btn active" role="tab" aria-selected="true" type="button">
+            <span class="mode-icon">📇</span>
+            <span>Flashcards <span class="tab-count">(8)</span></span>
+          </button>
+          <button id="modeQuizBtn" class="mode-btn" role="tab" aria-selected="false" type="button">
+            <span class="mode-icon">📝</span>
+            <span>Practice Quiz <span class="tab-count">(8)</span></span>
+          </button>
+        </div>
+
+        <div class="header-actions">
+          <button type="button" class="action-btn cram-open-study" id="cramOpenStudyBtn" data-cram-open aria-label="Cram Sheet: one-page printable chapter summary">📄 Cram Sheet</button>
+          <button id="shuffleBtn" type="button" title="Shuffle items" class="action-btn">🔀 Shuffle</button>
+          <button id="resetBtn" type="button" title="Reset all progress" class="action-btn ghost">Reset</button>
+        </div>
+      </header>
+
+      <div class="app-body">
+        <!-- Toolbar Controls (Custom In-Page Dropdowns) -->
+        <section class="controls-toolbar" aria-label="Deck controls">
+          <div class="control-item search-box">
+            <label for="searchInput" class="sr-only">Search</label>
+            <input id="searchInput" type="search" placeholder="🔍 Search term, cue, or scenario..." autocomplete="off" />
+          </div>
+
+          <!-- Custom Set Dropdown -->
+          <div class="control-item trss-dropdown" id="setDropdown">
+            <button type="button" class="dropdown-trigger" id="typeFilterBtn" aria-haspopup="listbox" aria-expanded="false" aria-label="Filter by Set">
+              <span class="control-label" id="typeFilterLabel">Set</span>
+              <span class="dropdown-value" id="typeFilterValue">All cards (8)</span>
+              <span class="dropdown-arrow" aria-hidden="true">▾</span>
+            </button>
+            <div class="dropdown-menu" id="typeFilterMenu" role="listbox" aria-label="Filter by Set">
+              <button type="button" class="dropdown-option selected" role="option" aria-selected="true" data-value="all">
+                <span class="option-check">✓</span>
+                <span class="option-text">All cards (8)</span>
+              </button>
+              <button type="button" class="dropdown-option" role="option" aria-selected="false" data-value="book-term">
+                <span class="option-check"></span>
+                <span class="option-text">Book terms (8)</span>
+              </button>
+              <button type="button" class="dropdown-option" role="option" aria-selected="false" data-value="lesson-concept">
+                <span class="option-check"></span>
+                <span class="option-text">Lesson concepts (0)</span>
+              </button>
+              <button type="button" class="dropdown-option" role="option" aria-selected="false" data-value="research-skill">
+                <span class="option-check"></span>
+                <span class="option-text">Research &amp; detail (0)</span>
+              </button>
+            </div>
+            <select id="typeFilter" class="sr-only" tabindex="-1" aria-hidden="true">
+              <option value="all">All cards (8)</option>
+              <option value="book-term">Book terms (8)</option>
+              <option value="lesson-concept">Lesson concepts (0)</option>
+              <option value="research-skill">Research &amp; detail (0)</option>
+            </select>
+          </div>
+
+          <!-- Custom Section Dropdown -->
+          <div class="control-item category-control trss-dropdown" id="sectionDropdown">
+            <button type="button" class="dropdown-trigger" id="categoryFilterBtn" aria-haspopup="listbox" aria-expanded="false" aria-label="Filter by Section">
+              <span class="control-label" id="categoryFilterLabel">Section</span>
+              <span class="dropdown-value" id="categoryFilterValue">All Sections</span>
+              <span class="dropdown-arrow" aria-hidden="true">▾</span>
+            </button>
+            <div class="dropdown-menu" id="categoryFilterMenu" role="listbox" aria-label="Filter by Section">
+              <!-- Dynamically populated via JavaScript -->
+            </div>
+            <select id="categoryFilter" class="sr-only" tabindex="-1" aria-hidden="true">
+              <option value="all">All Sections</option>
+            </select>
+          </div>
+        </section>
+
+        <!-- Status Bar -->
+        <section class="status-bar" aria-live="polite">
+          <div class="status-left">
+            <span id="deckStatus" class="status-pill">8 cards available</span>
+            <span id="categoryStatus" class="status-meta"></span>
+          </div>
+        </section>
+
+        <!-- Empty State -->
+        <section id="emptyState" class="empty-state hidden">
+          <h2>No items match the selected filters.</h2>
+          <p>Try clearing your search query or choosing "All Sections".</p>
+          <button id="clearFiltersBtn" type="button" class="btn-primary">Clear filters</button>
+        </section>
+
+        <!-- Flashcards Workspace -->
+        <section id="flashcardsWorkspace" class="workspace">
+          <div class="flashcard-scene">
+            <div id="flashcardElement" class="card-3d" tabindex="0" role="button" aria-label="Flashcard. Click or press Space to flip." aria-expanded="false">
+              <!-- Front Face -->
+              <div class="card-face card-front">
+                <div class="card-header">
+                  <div class="badge-group">
+                    <span id="fcTypeBadge" class="badge">Book term</span>
+                    <span id="fcCategoryBadge" class="badge badge-muted">Section</span>
+                  </div>
+                  <span id="fcCardNumber" class="card-counter">1 / 8</span>
+                </div>
+
+                <div class="card-front-content">
+                  <p class="eyebrow-card">Term / Academic Concept</p>
+                  <h2 id="fcTerm" class="term-heading">Loading...</h2>
+                  <div class="card-hint-group">
+                    <div class="flip-prompt">
+                      <span class="flip-icon">🔄</span>
+                      <span>Tap card or press <kbd>Space</kbd> to flip</span>
+                    </div>
+                    <p class="card-swipe-hint" id="fcSwipeHint" aria-hidden="true">
+                      Swipe left / right to move between cards
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Back Face (Scaffolded Breakdown: Cue -> Meaning -> Examples -> Distinctions) -->
+              <div class="card-face card-back">
+                <div class="card-header">
+                  <div class="badge-group">
+                    <span id="fcBackTypeBadge" class="badge">Book term</span>
+                    <span id="fcBackCategoryBadge" class="badge badge-muted">Section</span>
+                  </div>
+                  <span id="fcBackCardNumber" class="card-counter">1 / 8</span>
+                </div>
+
+                <div class="card-back-content">
+                  <h3 id="fcBackTerm" class="term-back-heading">Term</h3>
+
+                  <!-- 1. Quick Cue & Simplified Meaning -->
+                  <div class="layer-block layer-cue">
+                    <span class="layer-tag">Quick Cue &amp; Meaning</span>
+                    <div id="fcCue" class="cue-pill">cue</div>
+                    <p id="fcSimple" class="simple-text">simple explanation</p>
+                  </div>
+
+                  <!-- 2. Lesson Connections / Examples -->
+                  <div id="fcLessonLayer" class="layer-block layer-lesson">
+                    <span class="layer-tag">Lesson Connections</span>
+                    <ul id="fcExamplesList" class="examples-list"></ul>
+                  </div>
+
+                  <!-- 3. Application & Distinctions -->
+                  <div id="fcApplicationLayer" class="layer-block layer-apply">
+                    <span class="layer-tag">Distinguish It</span>
+                    <div id="fcCompareBox" class="compare-box hidden">
+                      <span id="fcCompareText"></span>
+                    </div>
+                  </div>
+
+                  <div class="flip-back-prompt">
+                    <span class="flip-icon">↩</span>
+                    <span>Tap card or press <kbd>Space</kbd> to flip back</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Flashcard Control Actions -->
+          <div class="workspace-actions">
+            <button type="button" class="fsr-open-btn fsr-open-study" id="fsrOpenStudyBtn" data-fsr-open hidden>
+              <span class="fsr-open-icon" aria-hidden="true">⛶</span>
+              <span class="fsr-open-text">Fullscreen Review</span>
+            </button>
+            <div class="nav-buttons" aria-label="Card navigation">
+              <button id="fcPrevBtn" type="button" class="btn-nav" title="Previous card (Left arrow)">
+                ← Previous
+              </button>
+              <button id="fcNextBtn" type="button" class="btn-nav btn-primary" title="Next card (Right arrow)">
+                Next →
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Practice Quiz Workspace -->
+        <section id="quizWorkspace" class="workspace hidden">
+          <div class="quiz-container">
+            <div class="quiz-card">
+              <div class="quiz-header">
+                <span id="quizCategoryBadge" class="badge badge-muted">Category</span>
+                <span id="quizQuestionNumber" class="card-counter">1 / 8</span>
+              </div>
+
+              <div class="quiz-prompt-box">
+                <p class="quiz-prompt-label">Scenario Prompt:</p>
+                <h2 id="quizPromptText" class="quiz-prompt-text">Scenario text goes here...</h2>
+              </div>
+
+              <div id="quizOptionsContainer" class="quiz-options-grid" role="radiogroup" aria-label="Answer options">
+                <!-- Dynamically populated options A, B, C, D -->
+              </div>
+
+              <!-- Quiz Explanation Box -->
+              <div id="quizFeedbackBox" class="quiz-feedback hidden" aria-live="assertive">
+                <div id="feedbackResultTitle" class="feedback-title"></div>
+                <div class="feedback-details">
+                  <div class="feedback-cue">
+                    <span class="cue-label">Quick Cue:</span>
+                    <span id="feedbackCueText" class="cue-pill"></span>
+                  </div>
+                  <p id="feedbackMeaningText" class="feedback-meaning"></p>
+                  <div id="feedbackCompareText" class="feedback-compare hidden"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Quiz Navigation / Next -->
+          <div class="workspace-actions quiz-actions">
+            <div class="quiz-score-badge">
+              <span>Score: <strong id="quizScoreText">0 / 0</strong></span>
+              <span id="quizAccuracyText" class="accuracy-percent">(0%)</span>
+            </div>
+            <div class="nav-buttons">
+              <button id="quizSkipBtn" type="button" class="btn-nav ghost">Skip</button>
+              <button id="quizNextBtn" type="button" class="btn-nav btn-primary" disabled>Next Question →</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- Chapter Cram Sheet (Candidate 2): read-only summary of the same card data. -->
+    <section id="cramView" class="page-view hidden" aria-labelledby="cramHeading">
+      <div class="view-container cram-screen">
+        <header id="cramHead" class="cram-head"></header>
+        <div class="cram-toolbar" role="group" aria-label="Cram sheet actions">
+          <button type="button" class="btn-primary cram-print-btn" id="cramPrintBtn" disabled aria-disabled="true" aria-describedby="cramPrintHelp cramPrintAdvice">
+            <span aria-hidden="true">🖨️</span> Print / Save as PDF
+          </button>
+          <button type="button" class="cram-back-btn" id="cramBackBtn">Back to Chapter</button>
+        </div>
+        <p id="cramStatus" class="cram-status" role="status" aria-live="polite">Preparing cram sheet…</p>
+        <p id="cramPrintHelp" class="cram-print-help" hidden></p>
+        <p id="cramPrintAdvice" class="cram-print-advice">
+          Designed for US Letter paper, portrait, 100% scale, with default margins. Check that the print preview shows exactly one page.
+          If your browser adds its own headers and footers, turn them off in the print settings. Other paper sizes or scaling are not guaranteed to fit on one page.
+        </p>
+        <article id="cramDoc" class="cram-doc"></article>
+        <p class="cram-full-link"><a id="cramFullChapterLink" href="./?mode=flashcards" hidden>Review every term and definition in Flashcards →</a></p>
+      </div>
+    </section>
+  </main>
+
+  <!-- TRSS Ad Slot: footer/bottom placement only. Never inside flashcard or quiz study UI. -->
+  <div class="trss-ad-slot" id="trssAdSlot" style="max-width:728px;margin:28px auto 0;padding:0 16px;text-align:center;">
+    <!-- ADSENSE SWAP START: to enable Google AdSense, replace the entire
+         <div class="trss-house-ad"> ... </div> block below with your AdSense
+         ad-unit snippet. Keep the outer .trss-ad-slot wrapper in place. -->
+    <!-- (house ad removed; paste AdSense unit here when ready) -->
+    <!-- ADSENSE SWAP END -->
+  </div>
+
+  <!-- Required Site Footer (Across All TRSS Views) -->
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div class="footer-logo-col">
+        <a href="https://trujoedigital.com" target="_blank" rel="noopener noreferrer" class="footer-logo-link" title="TruJoe Digital">
+          <img src="../../trujoe-digital-logo.png" alt="TruJoe Digital" class="footer-logo-img" />
+        </a>
+      </div>
+      <div class="footer-text-col">
+        <div class="footer-brand">TRSS — TruReview Student Studier</div>
+        <div class="footer-tagline">A free educational study tool by TruJoe Digital.</div>
+        <div class="footer-disclaimer">Not affiliated with, sponsored by, or endorsed by TrueReview or TrueReview Online LLC.</div>
+        <div class="footer-ads" style="margin-top:8px;font-size:12px;color:#94a3b8;">We may display ads from third parties that use cookies.</div>
+      </div>
+    </div>
+  </footer>
+</div>
+
+<!-- Print-only cram sheet; filled by cram-sheet.js, hidden from assistive tech (the on-screen #cramDoc is the accessible version). -->
+<div id="cramPrintSheet" class="cram-print-sheet" aria-hidden="true"></div>
+
+<!-- Chapter config + card data + study runtime -->
+<script>
+window.TRSS_CHAPTER = { num: 9, title: "QA Test Fixture (Synthetic - Not Course Material)", prefix: "CH9", course: "marketing", courseName: "Marketing", canonicalUrl: "https://trss.trujoedigital.com/marketing/chapter-9/", quizDepth: 1 };
+</script>
+<script src="core-cards.js"></script>
+<script src="lesson-cards.js"></script>
+<script src="extra-cards.js"></script>
+<script src="exam-countdown.js"></script>
+<script src="cram-sheet.js"></script>
+<script src="fullscreen-review.js"></script>
+<script src="study.js"></script>
+</body>
+</html>
