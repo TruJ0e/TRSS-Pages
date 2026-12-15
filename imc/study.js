@@ -1339,14 +1339,14 @@
   function handleRouting() {
     const params = new URLSearchParams(window.location.search || "");
     const mode = params.get("mode");
-    if (mode === "quiz") {
+    if (params.get("view") === "guide") {
+      showView("chapter");
+    } else if (mode === "quiz") {
       showView("study");
       switchMode("quiz");
-    } else if (mode === "flashcards") {
+    } else {
       showView("study");
       switchMode("flashcards");
-    } else {
-      showView("chapter");
     }
   }
 
@@ -1451,7 +1451,7 @@
   // Handle study back buttons
   function handleStudyBack(e) {
     e.preventDefault();
-    window.location.href = "./";
+    window.location.href = "./?view=guide";
   }
 
   // Event Listeners
