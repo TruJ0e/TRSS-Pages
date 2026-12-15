@@ -56,6 +56,8 @@
 </div>
 <script type="module">
 import { walletInfo, h } from "./common/kit.js?v=11";
+const imc = new URLSearchParams(location.search).get("chapter") === "imc";
+if (imc) { document.querySelector(".hero-hub h1").textContent = "IMC Study Games"; document.querySelector(".hero-hub p").textContent = "All seven games use your IMC final exam study terms."; document.querySelector(".hub-top a").href = "../imc/"; document.querySelector(".foot a").href = "../imc/"; }
 const G = [
   ["runner", "🏃", "Term Runner", "Free-run across city rooftops — jump the gaps, slide under pipes, then dash through the gate with the right term.", ["Action", "Reading"], "#3a2a10", "#ffb020"],
   ["hop", "🐸", "Term Hop", "Bounce up the pond, catch flies, then land on the lily pad with the right term.", ["Action", "Reading"], "#0f3a2c", "#6ee7b7"],
@@ -68,7 +70,7 @@ const G = [
 const best = (id) => { try { return Math.max(+JSON.parse(localStorage.getItem(`trss-${id === "tetris" ? "drop" : id}-best-relaxed`) || 0), +JSON.parse(localStorage.getItem(`trss-${id === "tetris" ? "drop" : id}-best-challenge`) || 0)); } catch { return 0; } };
 document.getElementById("games").append(...G.map(([id, ico, name, desc, tags, c1, c2], i) => {
   const b = best(id);
-  return h("a", { class: "gcard", href: id + "/", style: `--c1:${c1};--c2:${c2};animation-delay:${i * 0.05}s` },
+  return h("a", { class: "gcard", href: id + "/" + (imc ? "?chapter=imc" : ""), style: `--c1:${c1};--c2:${c2};animation-delay:${i * 0.05}s` },
     h("span", { class: "ico", "aria-hidden": "true" }, ico), h("h2", {}, name), h("p", {}, desc),
     h("span", { class: "tags" }, tags.map((t) => h("span", {}, t))), b ? h("span", { class: "best" }, "🏆 " + b) : null);
 }));
