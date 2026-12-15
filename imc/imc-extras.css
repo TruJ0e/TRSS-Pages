@@ -760,3 +760,39 @@ html.trss-fsr-open body {
 .cram-doc-notice { color:var(--text-main); }
 
 @media(max-width:767px){#imcReviewView{padding:16px 12px 24px}.imc-guide-tools{display:flex;flex-wrap:wrap;gap:8px}.imc-guide-tools .btn-nav{flex:0 1 auto}}
+
+/* Mobile study focus: fill the available browser viewport, not the physical
+   screen behind Safari/Chrome chrome. Keep landing, footer and desktop intact. */
+@media (max-width: 767px) {
+  .app-viewport:has(#studyView:not(.hidden)):not(:has(#cramView:not(.hidden))) {
+    height: 100dvh; max-height: 100dvh;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .app-viewport:has(#studyView:not(.hidden)):not(:has(#cramView:not(.hidden))) > .site-footer,
+  .app-viewport:has(#studyView:not(.hidden)):not(:has(#cramView:not(.hidden))) > .trss-ad-slot,
+  .app-viewport:has(#studyView:not(.hidden)):not(:has(#cramView:not(.hidden))) > .site-topbar {
+    display: none !important;
+  }
+  #studyView { padding: 0; }
+  #studyView .app-header { padding: 6px 8px; gap: 4px; }
+  #studyView .branding { flex-direction: row; justify-content: space-between; text-align: left; align-items: center; }
+  #studyView .branding .app-title { display: none; }
+  #studyView .branding .eyebrow-row { width: 100%; justify-content: space-between; }
+  #studyView .study-back-btn { min-height: 34px; display: inline-flex; align-items: center; }
+  #studyView .mode-btn { min-height: 36px; }
+  #studyView .app-body { padding: 4px 8px 6px; }
+  #studyView .controls-toolbar { gap: 4px; margin-bottom: 2px; }
+  #studyView .controls-toolbar input { font-size: 16px; }
+  #studyView .flashcard-scene { max-width: none; padding: 0; }
+  #studyView .card-3d { max-height: none; height: 100%; }
+  #studyView .card-face { padding: 10px 12px; }
+  #studyView .card-back-content { display: block; overflow-y: auto; }
+  #studyView .card-back-content .layer-block { overflow-wrap: anywhere; }
+  #studyView .quiz-card { display: block; overflow-y: auto; }
+  #studyView .quiz-actions { flex-shrink: 0; }
+  #studyView .quiz-actions button { min-height: 40px; }
+  #studyView #flashcardsWorkspace .workspace-actions { display: flex !important; margin-top: 5px; justify-content: center; gap: 5px; }
+  #studyView #flashcardsWorkspace .workspace-actions .nav-buttons { display: flex; flex: 1; gap: 5px; }
+  #studyView #flashcardsWorkspace .workspace-actions .nav-buttons button { min-height: 36px; }
+  #studyView .fsr-open-study:not([hidden]) { min-height: 36px; flex: 0 0 auto; padding: 5px 8px; }
+}
